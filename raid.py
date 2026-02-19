@@ -11,6 +11,8 @@ import tkinter as tk
 from tkinter import simpledialog
 import mouse
 
+# Not finished
+
 def quit_script():
     print("\n[!] Killswitch activated. Exiting...")
     os._exit(0)

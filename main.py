@@ -1,3 +1,5 @@
+# No longer in use
+
 import easyocr
 from PIL import Image
 import numpy as np
