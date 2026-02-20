@@ -1,0 +1,8 @@
+easyocr
+Pillow
+numpy
+torch
+pygetwindow
+pyautogui
+keyboard
+mouse
