@@ -1,0 +1,199 @@
+from PIL import Image
+import numpy as np
+import pygetwindow as gw
+import pyautogui
+import time
+import keyboard
+import os
+import tkinter as tk
+from tkinter import simpledialog
+import mouse
+import screen_grab
+
+def quit_script():
+    print("\n[!] Killswitch activated. Exiting...")
+    os._exit(0)
+
+keyboard.add_hotkey('esc', quit_script)
+
+def color_check(base_x, base_y):
+    return pyautogui.pixelMatchesColor(base_x + 1400, base_y + 900, (90, 90, 90), tolerance=3)
+
+def is_on_top(name):
+    active_window = gw.getActiveWindow()
+
+    # Check if any window is actually focused
+    if active_window is None:
+        return False
+
+    # Check if the target name is in the active window's title
+    if name.lower() in active_window.title.lower():
+        # Double check it isn't minimized (some apps stay 'active' while minimizing)
+        if not active_window.isMinimized:
+            return active_window
+    return None
+
+def is_opened(name):
+    window = is_on_top(name)
+    if window:
+        return True
+    return False
+
+def switch_to_window(title):
+    try:
+        # Find the window
+        win = gw.getWindowsWithTitle(title)[0]
+        
+        # Bring it to front
+        if win.isMinimized:
+            win.restore()
+        
+        win.activate()
+        print(f"Switched to {title}")
+    except IndexError:
+        print("Window not found.")
+
+
+def main():
+    count = 0
+    check = False
+    if is_opened("Zen"):
+        # Pick game region
+        target_region = screen_grab.find_transparent_image_bounds(r'resource\test_region.png', confidence=0.85)
+        while True:
+            # if not target_region:
+            #     target_region = side_region
+            # else:
+            if target_region:
+                tl = target_region["top_left"]
+                br = target_region["bottom_right"]
+                
+                base_x = tl[0]
+                base_y = tl[1]
+                offset_y = 320
+                
+                print(f"Top-Left is at: X={tl[0]}, Y={tl[1]}")
+                print(f"Bottom-Right is at: X={br[0]}, Y={br[1]}")
+                while count <= 3:
+                    if screen_grab.image_exists_in_region(r'resource\server_error.png', confidence=0.9):
+                        pyautogui.press('f5')
+                        time.sleep(3)
+                        continue
+                    if screen_grab.image_exists_in_region(r'resource\OK.png', confidence=0.8):
+                        # print("ok")
+                        time.sleep(0.5)
+                        screen_grab.click_button(r'resource\OK.png', confidence=0.8)
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\refill.png', confidence=0.9):
+                        # print("refill")
+                        # Click 1: (Originally 1503, 931)
+                        time.sleep(0.5)
+                        screen_grab.click_button(r'resource\use.png')
+                        time.sleep(2)
+                        # Click 2: (Originally 1348, 877)
+                        screen_grab.click_button(r'resource\OK.png')
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\raid_button.png'):
+                        screen_grab.click_button(r'resource\raid_button.png')
+                        time.sleep(0.5)
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\start_game.png', confidence=0.85):
+                        screen_grab.click_button(r'resource\start_game.png')
+                        time.sleep(0.5)
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\result.png', confidence=0.95):
+                        # print("result")
+                        time.sleep(0.5)
+                        screen_grab.click_button(r'resource\return.png')
+                        if count > 0:
+                            count = count - 1
+                        else:
+                            count = 0
+                        time.sleep(0.5)
+                        continue
+                    
+                    if count == 3 or screen_grab.image_exists_in_region(r'resource\no_raid.png', confidence=0.99):
+                        while not screen_grab.image_exists_in_region(r'resource\unconfirmed.png', confidence=0.95):
+                            screen_grab.click_button(r'resource\regular.png', confidence=0.95)
+                            time.sleep(0.5)
+                            screen_grab.click_button(r'resource\event_reload.png', confidence=0.95)
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\raid_list.png', confidence=0.95):
+                        # print("raid pick")
+                        time.sleep(0.5)
+                        while screen_grab.image_exists_in_region(r'resource\unconfirmed.png', confidence=0.975):
+                            time.sleep(0.5)
+                            screen_grab.click_button(r'resource\unconfirmed.png', confidence=0.975)
+                            time.sleep(0.5)
+                            count = count - screen_grab.count_image_occurrences_color(r'resource\success.png')
+                            if count < 0:
+                                count = 0
+                            time.sleep(0.5)
+                            screen_grab.click_button(r'resource\batch_check.png', confidence=0.975)
+                            time.sleep(0.5)
+                            if count == 3:
+                                break
+                        pyautogui.click(base_x + 696, base_y + offset_y + 167 * count)
+                        time.sleep(0.5)
+                        continue
+
+                    if screen_grab.image_exists_in_region(r'resource\eido_pick.png', confidence=0.95):
+                        # print("eido pick")
+                        time.sleep(0.5)
+                        pyautogui.click(base_x + 612, base_y + 494)
+                        time.sleep(2)
+                        screen_grab.click_button(r'resource\go_to_quest.png')
+                        time.sleep(0.5)
+                        continue
+
+                    if screen_grab.image_exists_in_region(r'resource\win_raid.png'):
+                        # print("next")
+                        time.sleep(0.5)
+                        screen_grab.click_button(r'resource\win_raid.png')
+                        time.sleep(0.5)
+                        continue
+
+                    if screen_grab.image_exists_in_region(r'resource\resus.png', confidence=0.85) or screen_grab.image_exists_in_region(r'resource\continue.png', confidence=0.85):
+                        # print("resus")
+                        time.sleep(0.5)
+                        if screen_grab.image_exists_in_region(r'resource\resus.png', confidence=0.85):
+                            screen_grab.click_button(r'resource\resus.png')
+                            time.sleep(1)
+                        screen_grab.click_button(r'resource\cancel.png', confidence=0.8)
+                        time.sleep(0.5)
+                        screen_grab.click_button(r'resource\quest_list.png')
+                        count += 1
+                        continue
+
+                    if screen_grab.image_exists_in_region(r'resource\in_battle.png', confidence=0.8):
+                        # print("in battle")
+                        time.sleep(0.5)
+                        last_time = time.time()
+                        # print(last_time)
+                        while screen_grab.image_exists_in_region(r'resource\in_battle.png'):
+                            current_time = time.time()
+                            if current_time - last_time >= 90:
+                                screen_grab.click_button(r'resource\reload.png')
+                                last_time = time.time()
+                                # print(last_time)
+                            if not check:
+                                if screen_grab.image_exists_in_region(r'resource\auto_off.png'):
+                                    screen_grab.click_button_x_times(r'resource\auto_off.png', 2)
+                                    time.sleep(0.5)
+                                    check = True
+                                else:
+                                    check = False
+                            screen_grab.click_button(r'resource\attack.png', confidence=0.95)
+                        continue
+    else:
+        print('Is minimized')
+        switch_to_window("Zen")
+        main()
+        
+if __name__ == "__main__":
+    main()
