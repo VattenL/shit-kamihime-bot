@@ -1,7 +1,5 @@
-import easyocr
 from PIL import Image
 import numpy as np
-import torch
 import pygetwindow as gw
 import pyautogui
 import time
@@ -10,14 +8,16 @@ import os
 import tkinter as tk
 from tkinter import simpledialog
 import mouse
-
-# Not finished
+import screen_grab
 
 def quit_script():
     print("\n[!] Killswitch activated. Exiting...")
     os._exit(0)
 
 keyboard.add_hotkey('esc', quit_script)
+
+def color_check(base_x, base_y):
+    return pyautogui.pixelMatchesColor(base_x + 1400, base_y + 900, (90, 90, 90), tolerance=3)
 
 def is_on_top(name):
     active_window = gw.getActiveWindow()
@@ -34,7 +34,7 @@ def is_on_top(name):
     return None
 
 def is_opened(name):
-    window = is_on_top("Zen")
+    window = is_on_top(name)
     if window:
         return True
     return False
@@ -53,183 +53,143 @@ def switch_to_window(title):
     except IndexError:
         print("Window not found.")
 
-reader = easyocr.Reader(['en'], gpu=True)
-
-def take_screenshot(target_region):
-    screenshot = pyautogui.screenshot(region=target_region)
-    frame = np.array(screenshot)
-    results = reader.readtext(frame)
-    return results
-
-def reload(reg_x, reg_y):
-    # For absolute position (1653, 369)
-    pyautogui.click(reg_x + 581, reg_y + 210)
-    
-    time.sleep(1.5)
-    
-    # For absolute position (1416, 368)
-    pyautogui.click(reg_x + 344, reg_y + 209)
-    
-def click_on_text(s, bbox, text, reg_x, reg_y):
-    if s in text:
-        tl = bbox[0]
-        br = bbox[2]
-        
-        # 2. Calculate the center relative to the screenshot
-        center_x = (tl[0] + br[0]) // 2
-        center_y = (tl[1] + br[1]) // 2
-        
-        # 3. Add the region's origin to get absolute screen coordinates
-        abs_x = reg_x + center_x
-        abs_y = reg_y + center_y
-        
-        pyautogui.click(abs_x, abs_y)
-
-    
-def click_on_text_x_times(s, bbox, text, reg_x, reg_y, times):
-    if s in text:
-        tl = bbox[0]
-        br = bbox[2]
-        
-        # 2. Calculate the center relative to the screenshot
-        center_x = (tl[0] + br[0]) // 2
-        center_y = (tl[1] + br[1]) // 2
-        
-        # 3. Add the region's origin to get absolute screen coordinates
-        abs_x = reg_x + center_x
-        abs_y = reg_y + center_y
-        for i in range (times):
-            pyautogui.click(abs_x, abs_y)
 
 def main():
     count = 0
     check = False
     if is_opened("Zen"):
         # Pick game region
-        print("Upper left: ")
-        mouse.wait(button='left', target_types=['down'])
-        reg_x, reg_y = pyautogui.position()
-        mouse.wait(button='left', target_types=['up'])
-
-        print("Lower right: ")
-        mouse.wait(button='left', target_types=['down'])
-        x2, y2 = pyautogui.position()
-        mouse.wait(button='left', target_types=['up'])
-
-        target_region = (reg_x, reg_y, x2 - reg_x, y2 - reg_y)
-        
+        target_region = screen_grab.find_transparent_image_bounds(r'resource\test_region.png', confidence=0.85)
         while True:
-            
-            results = take_screenshot(target_region)
-            
-            for (bbox, text, prob) in results:
-                if "Support ID" in text:
-                    print("Raid")
-                    pyautogui.click(reg_x + 658, reg_y + 355)
-                    time.sleep(2)
-                    pyautogui.click(reg_x + 901, reg_y + 911)
-                    time.sleep(2)
-                    continue
+            # if not target_region:
+            #     target_region = side_region
+            # else:
+            if target_region:
+                tl = target_region["top_left"]
+                br = target_region["bottom_right"]
                 
+                base_x = tl[0]
+                base_y = tl[1]
+                offset_y = 320
                 
-                elif "Eidolons" in text: # Eidolon choose
-                    print("Eido")
-                    # For the absolute position (1798, 708)
-                    pyautogui.click(reg_x + 726, reg_y + 549)
-                    time.sleep(2)
-                    pyautogui.click(reg_x + 901, reg_y + 911)
-                    time.sleep(2)
-                    continue
-                    
-                
-                elif "Confirmation of" in text: # Raids using materials
-                    print("Retry mats")
-                    pyautogui.click(reg_x + 891, reg_y + 671)
-                    time.sleep(2)
-                    continue
-
-                elif "rank up" in text.lower(): # Case level up
-                    print("Up")
-                    pyautogui.click(reg_x + 716, reg_y + 738)
-                    time.sleep(2)
-                    continue
-                
-                elif "Not enough" in text: # Refill
-                    print("Refill")
-                    pyautogui.click(reg_x + 858, reg_y + 748) # (1930, 907)
-                    time.sleep(2)
-                    pyautogui.click(reg_x + 748, reg_y + 696) # (1820, 855)
-                    time.sleep(2)
-                    continue
-                
-                elif "Stamp" in text:
-                    print("Stamp")
-                    # In Battle Sequence
-                    sub_region = (reg_x + 1087, reg_y + 855, 324, 98)
-                    temp = take_screenshot(sub_region)
-                    for (bbox2, text2, prob2) in temp:
-                        if "Off" in text2:
-                            click_on_text_x_times("Off", bbox2, text2, reg_x + 1087, reg_y + 855, 2)
-                            check = True
-                            time.sleep(1)
-                    if check is not True:
-                        pyautogui.click(reg_x + 999, reg_y + 843)
-                        time.sleep(1)
-                    else:
+                print(f"Top-Left is at: X={tl[0]}, Y={tl[1]}")
+                print(f"Bottom-Right is at: X={br[0]}, Y={br[1]}")
+                while count <= 3:
+                    if screen_grab.image_exists_in_region(r'resource\server_error.png', confidence=0.9):
+                        pyautogui.press('f5')
+                        time.sleep(3)
                         continue
-                
-                elif "Continue" in text:
-                    print("Failed")
-                    click_on_text("Cancel", bbox, text, reg_x, reg_y)
-                    time.sleep(1)
-                    click_on_text("Cancel", bbox, text, reg_x, reg_y)
-                    time.sleep(1)
-                    click_on_text("Support Request", bbox, text, reg_x, reg_y)
-                    time.sleep(1)
-                    # For absolute position (1937, 948)
-                    pyautogui.click(reg_x + 865, reg_y + 789)
-                    time.sleep(1)
-                    # For absolute position (2463, 236) - Top Right area
-                    pyautogui.click(reg_x + 1391, reg_y + 77)
-                    time.sleep(2)
-
-                    # For absolute position (1580, 962) - Bottom Left-ish area
-                    pyautogui.click(reg_x + 508, reg_y + 803)
-                    time.sleep(2)
-
-                    # For absolute position (1944, 736) - Middle Right area
-                    pyautogui.click(reg_x + 872, reg_y + 577)
-                    time.sleep(2)
-                    count += 1
-                    continue
+                    if screen_grab.image_exists_in_region(r'resource\OK.png', confidence=0.8):
+                        # print("ok")
+                        time.sleep(0.5)
+                        screen_grab.click_button(r'resource\OK.png', confidence=0.8)
+                        continue
                     
-                elif "Support Request" in text:
-                    print("Request")
-                    pyautogui.click(reg_x + 865, reg_y + 789)
-                    time.sleep(1)
-                    continue
-
-                elif "because all the" in text or "Next" in text: # Finish Battle
-                    print("Done")
-                    pyautogui.click(reg_x + 736, reg_y + 568) # (1808, 727)
-                    time.sleep(0.5)
-                    pyautogui.click(reg_x + 961, reg_y + 858) # (2033, 1017)
-                    time.sleep(2)
-                    completed_loops += 1
-                    continue
+                    if screen_grab.image_exists_in_region(r'resource\refill.png', confidence=0.9):
+                        # print("refill")
+                        # Click 1: (Originally 1503, 931)
+                        time.sleep(0.5)
+                        screen_grab.click_button(r'resource\use.png')
+                        time.sleep(2)
+                        # Click 2: (Originally 1348, 877)
+                        screen_grab.click_button(r'resource\OK.png')
+                        continue
                     
-
-                elif "MVP" in text: # Retry screen
-                    print("Retry")
-                    pyautogui.click(reg_x + 759, reg_y + 845) # (1831, 1004)
-                    time.sleep(1.5)
-                    # For the absolute position (1875, 1060)
-                    pyautogui.click(reg_x + 803, reg_y + 901)
-                    time.sleep(5)
+                    if screen_grab.image_exists_in_region(r'resource\raid_button.png'):
+                        screen_grab.click_button(r'resource\raid_button.png')
+                        time.sleep(0.5)
+                        continue
                     
-                if count == 3:
-                    reload(reg_x, reg_y)
-            time.sleep(2)
+                    if screen_grab.image_exists_in_region(r'resource\start_game.png', confidence=0.85):
+                        screen_grab.click_button(r'resource\start_game.png')
+                        time.sleep(0.5)
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\result.png', confidence=0.95):
+                        # print("result")
+                        time.sleep(0.5)
+                        screen_grab.click_button(r'resource\return.png')
+                        if count > 0:
+                            count = count - 1
+                        else:
+                            count = 0
+                        time.sleep(0.5)
+                        continue
+                    
+                    if count == 3 or screen_grab.image_exists_in_region(r'resource\no_raid.png', confidence=0.99):
+                        while not screen_grab.image_exists_in_region(r'resource\unconfirmed.png', confidence=0.95):
+                            screen_grab.click_button(r'resource\regular.png', confidence=0.95)
+                            time.sleep(0.5)
+                            screen_grab.click_button(r'resource\event_reload.png', confidence=0.95)
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\raid_list.png', confidence=0.95):
+                        # print("raid pick")
+                        time.sleep(0.5)
+                        while screen_grab.image_exists_in_region(r'resource\unconfirmed.png', confidence=0.975):
+                            time.sleep(0.5)
+                            screen_grab.click_button(r'resource\unconfirmed.png', confidence=0.975)
+                            time.sleep(0.5)
+                            count = count - screen_grab.count_image_occurrences_color(r'resource\success.png')
+                            if count < 0:
+                                count = 0
+                            time.sleep(0.5)
+                            screen_grab.click_button(r'resource\batch_check.png', confidence=0.975)
+                            time.sleep(0.5)
+                            if count == 3:
+                                break
+                        pyautogui.click(base_x + 696, base_y + offset_y + 167 * count)
+                        time.sleep(0.5)
+                        continue
+
+                    if screen_grab.image_exists_in_region(r'resource\eido_pick.png', confidence=0.95):
+                        # print("eido pick")
+                        time.sleep(0.5)
+                        pyautogui.click(base_x + 612, base_y + 494)
+                        time.sleep(2)
+                        screen_grab.click_button(r'resource\go_to_quest.png')
+                        time.sleep(0.5)
+                        continue
+
+                    if screen_grab.image_exists_in_region(r'resource\win_raid.png'):
+                        # print("next")
+                        time.sleep(0.5)
+                        screen_grab.click_button(r'resource\win_raid.png')
+                        time.sleep(0.5)
+                        continue
+
+                    if screen_grab.image_exists_in_region(r'resource\resus.png', confidence=0.85) or screen_grab.image_exists_in_region(r'resource\continue.png', confidence=0.85):
+                        # print("resus")
+                        time.sleep(0.5)
+                        if screen_grab.image_exists_in_region(r'resource\resus.png', confidence=0.85):
+                            screen_grab.click_button(r'resource\resus.png')
+                            time.sleep(1)
+                        screen_grab.click_button(r'resource\cancel.png', confidence=0.8)
+                        time.sleep(0.5)
+                        screen_grab.click_button(r'resource\quest_list.png')
+                        count += 1
+                        continue
+
+                    if screen_grab.image_exists_in_region(r'resource\in_battle.png', confidence=0.8):
+                        # print("in battle")
+                        time.sleep(0.5)
+                        last_time = time.time()
+                        # print(last_time)
+                        while screen_grab.image_exists_in_region(r'resource\in_battle.png'):
+                            current_time = time.time()
+                            if current_time - last_time >= 90:
+                                screen_grab.click_button(r'resource\reload.png')
+                                last_time = time.time()
+                                # print(last_time)
+                            if not check:
+                                if screen_grab.image_exists_in_region(r'resource\auto_off.png'):
+                                    screen_grab.click_button_x_times(r'resource\auto_off.png', 2)
+                                    time.sleep(0.5)
+                                    check = True
+                                else:
+                                    check = False
+                            screen_grab.click_button(r'resource\attack.png', confidence=0.95)
+                        continue
     else:
         print('Is minimized')
         switch_to_window("Zen")
