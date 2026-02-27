@@ -57,6 +57,7 @@ def switch_to_window(title):
 def main():
     count = 0
     check = False
+    no_raid_check = False
     if is_opened("Zen"):
         # Pick game region
         target_region = screen_grab.find_transparent_image_bounds(r'resource\test_region.png', confidence=0.85)
@@ -95,6 +96,11 @@ def main():
                         screen_grab.click_button(r'resource\OK.png')
                         continue
                     
+                    if screen_grab.image_exists_in_region(r'resource\send.png', confidence=0.9):
+                        screen_grab.click_button(r'resource\send.png')
+                        time.sleep(1)
+                        continue
+                    
                     if screen_grab.image_exists_in_region(r'resource\raid_button.png'):
                         screen_grab.click_button(r'resource\raid_button.png')
                         time.sleep(0.5)
@@ -116,11 +122,16 @@ def main():
                         time.sleep(0.5)
                         continue
                     
-                    if count == 3 or screen_grab.image_exists_in_region(r'resource\no_raid.png', confidence=0.99):
+                    if screen_grab.image_exists_in_region(r'resource\no_raid.png', confidence=0.99):
+                        screen_grab.click_button(r'resource\event_reload.png', confidence=0.95)
+                        time.sleep(0.5)
+                        screen_grab.click_button(r'resource\regular.png', confidence=0.95)
+                    
+                    if count == 3 and not screen_grab.image_exists_in_region(r'resource\unconfirmed.png', confidence=0.95):
                         while not screen_grab.image_exists_in_region(r'resource\unconfirmed.png', confidence=0.95):
-                            screen_grab.click_button(r'resource\regular.png', confidence=0.95)
-                            time.sleep(0.5)
                             screen_grab.click_button(r'resource\event_reload.png', confidence=0.95)
+                            time.sleep(0.5)
+                            screen_grab.click_button(r'resource\regular.png', confidence=0.95)
                         continue
                     
                     if screen_grab.image_exists_in_region(r'resource\raid_list.png', confidence=0.95):
@@ -188,7 +199,12 @@ def main():
                                     check = True
                                 else:
                                     check = False
-                            screen_grab.click_button(r'resource\attack.png', confidence=0.95)
+                            if screen_grab.image_exists_in_region(r'resource\server_error.png', confidence=0.9):
+                                return
+                            if screen_grab.image_exists_in_region(r'resource\attack.png', confidence=0.95):
+                                screen_grab.click_button(r'resource\attack.png', confidence=0.95)
+                            else:
+                                break
                         continue
     else:
         print('Is minimized')
