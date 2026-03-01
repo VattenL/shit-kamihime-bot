@@ -71,20 +71,42 @@ def click_button(path, confidence=0.80):
     
     pyautogui.click(center_x, center_y)
     
-def click_button_x_times(path, x):
-    bounds = find_transparent_image_bounds(path, confidence=0.80)
-    if not bounds:
-        return None
+def click_button_x_times(template_path, x, confidence=0.8):
+    with mss.mss() as sct:
+        mss_region = sct.monitors[1]
         
-    # Get the top-left starting point
-    top_left_x = bounds["top_left"][0]
-    top_left_y = bounds["top_left"][1]
-    
-    # Calculate the center by adding half the width and half the height
-    center_x = top_left_x + (bounds["width"] // 2)
-    center_y = top_left_y + (bounds["height"] // 2)
-    for i in range (x):
-        pyautogui.click(center_x, center_y)
+        # 1. Grab the screen
+        screen_chunk = np.array(sct.grab(mss_region))
+        screen_color = cv2.cvtColor(screen_chunk, cv2.COLOR_BGRA2BGR)
+        
+        # 2. Load the template
+        template_color = cv2.imread(template_path, cv2.IMREAD_COLOR)
+        
+        if template_color is None:
+            print(f"Error: Could not load '{template_path}'")
+            return False
+            
+        # 3. Match the template
+        result = cv2.matchTemplate(screen_color, template_color, cv2.TM_CCOEFF_NORMED)
+        
+        # We need max_loc this time to get the X and Y coordinates!
+        _, max_val, _, max_loc = cv2.minMaxLoc(result)
+        
+        # 4. If found, calculate center and click
+        if max_val >= confidence:
+            h, w = template_color.shape[:2]
+            
+            # max_loc[0] is X, max_loc[1] is Y
+            center_x = max_loc[0] + (w // 2)
+            center_y = max_loc[1] + (h // 2)
+            
+            for i in range(x):
+                pyautogui.click(center_x, center_y)
+            return True
+            
+        else:
+            print(f"Could not click. '{template_path}' not found.")
+            return False
 
 
 def move_to_button(path):
@@ -123,6 +145,42 @@ def image_exists_in_region(template_path, confidence=0.7):
         else:
             return False
         
+def click_image_in_region(template_path, confidence=0.8):
+    with mss.mss() as sct:
+        mss_region = sct.monitors[1]
+        
+        # 1. Grab the screen
+        screen_chunk = np.array(sct.grab(mss_region))
+        screen_color = cv2.cvtColor(screen_chunk, cv2.COLOR_BGRA2BGR)
+        
+        # 2. Load the template
+        template_color = cv2.imread(template_path, cv2.IMREAD_COLOR)
+        
+        if template_color is None:
+            print(f"Error: Could not load '{template_path}'")
+            return False
+            
+        # 3. Match the template
+        result = cv2.matchTemplate(screen_color, template_color, cv2.TM_CCOEFF_NORMED)
+        
+        # We need max_loc this time to get the X and Y coordinates!
+        _, max_val, _, max_loc = cv2.minMaxLoc(result)
+        
+        # 4. If found, calculate center and click
+        if max_val >= confidence:
+            h, w = template_color.shape[:2]
+            
+            # max_loc[0] is X, max_loc[1] is Y
+            center_x = max_loc[0] + (w // 2)
+            center_y = max_loc[1] + (h // 2)
+            
+            pyautogui.click(center_x, center_y)
+            return True
+            
+        else:
+            # print(f"Could not click. '{template_path}' not found.")
+            return False
+        
 def count_image_occurrences_color(template_path, confidence=0.8):
     with mss.mss() as sct:
         # 1. Grab the screen and convert to standard 3-channel color (BGR)
@@ -159,8 +217,58 @@ def count_image_occurrences_color(template_path, confidence=0.8):
         rectangles, _ = cv2.groupRectangles(rectangles, groupThreshold=1, eps=0.2)
         
         return len(rectangles)
+    
+def click_specific_occurrence(template_path, index_to_click=0, confidence=0.8):
+    with mss.mss() as sct:
+        monitor = sct.monitors[1]
+        screen_chunk = np.array(sct.grab(monitor))
+        screen_color = cv2.cvtColor(screen_chunk, cv2.COLOR_BGRA2BGR)
+        
+        template_color = cv2.imread(template_path, 1)
+        
+        if template_color is None:
+            print(f"Error: Could not load '{template_path}'")
+            return False
+            
+        h, w = template_color.shape[:2]
+        result = cv2.matchTemplate(screen_color, template_color, cv2.TM_CCOEFF_NORMED)
+        
+        locations = np.where(result >= confidence)
+        points = list(zip(*locations[::-1]))
+        
+        if not points:
+            print("Image not found on screen.")
+            return False
+            
+        rectangles = []
+        for p in points:
+            rectangles.append([int(p[0]), int(p[1]), w, h])
+            
+        rectangles, _ = cv2.groupRectangles(rectangles, groupThreshold=1, eps=0.2)
+        
+        # --- NEW CLICKING LOGIC ---
+        
+        # 1. Check if the index they want actually exists
+        if index_to_click >= len(rectangles):
+            # print(f"Error: You asked for index {index_to_click}, but only found {len(rectangles)} images.")
+            return False
+            
+        # 2. Grab the specific rectangle the user asked for (rectangles[x])
+        target_rect = rectangles[index_to_click]
+        
+        # 3. Unpack the four values from that specific rectangle
+        box_x, box_y, box_w, box_h = target_rect
+        
+        # 4. Calculate the center point
+        center_x = box_x + (box_w // 2)
+        center_y = box_y + (box_h // 2)
+        
+        # 5. Click it
+        pyautogui.click(x=center_x, y=center_y)
+        
+        return True
 
 # --- How to use it ---
 if __name__ == "__main__":
     icon_count = count_image_occurrences_color(r'resource\success.png', confidence=0.85)
-    print(f"Found {icon_count} matching icons on screen!")
+    click_specific_occurrence(r'resource\bp.png', index_to_click=0, confidence=0.85)
