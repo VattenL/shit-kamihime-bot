@@ -1,7 +1,5 @@
-import easyocr
 from PIL import Image
 import numpy as np
-import torch
 import pygetwindow as gw
 import pyautogui
 import time
@@ -10,12 +8,16 @@ import os
 import tkinter as tk
 from tkinter import simpledialog
 import mouse
+import screen_grab
 
 def quit_script():
     print("\n[!] Killswitch activated. Exiting...")
     os._exit(0)
 
 keyboard.add_hotkey('esc', quit_script)
+
+def color_check(base_x, base_y):
+    return pyautogui.pixelMatchesColor(base_x + 1400, base_y + 900, (90, 90, 90), tolerance=3)
 
 def is_on_top(name):
     active_window = gw.getActiveWindow()
@@ -32,7 +34,7 @@ def is_on_top(name):
     return None
 
 def is_opened(name):
-    window = is_on_top("Zen")
+    window = is_on_top(name)
     if window:
         return True
     return False
@@ -51,96 +53,90 @@ def switch_to_window(title):
     except IndexError:
         print("Window not found.")
 
-reader = easyocr.Reader(['en'], gpu=True)
-
-def take_screenshot(target_region):
-    screenshot = pyautogui.screenshot(region=target_region)
-    frame = np.array(screenshot)
-    results = reader.readtext(frame)
-    return results
-
-def click_on_text(s, bbox, text, reg_x, reg_y):
-    if s in text:
-        tl = bbox[0]
-        br = bbox[2]
-        
-        # 2. Calculate the center relative to the screenshot
-        center_x = (tl[0] + br[0]) // 2
-        center_y = (tl[1] + br[1]) // 2
-        
-        # 3. Add the region's origin to get absolute screen coordinates
-        abs_x = reg_x + center_x
-        abs_y = reg_y + center_y
-        pyautogui.click(abs_x, abs_y)
 
 def main():
-    total_loops = 74
-    completed_loops = 0
+    count = 0
+    check = False
+    no_raid_check = False
     if is_opened("Zen"):
         # Pick game region
-        print("Upper left: ")
-        mouse.wait(button='left', target_types=['down'])
-        reg_x, reg_y = pyautogui.position()
-        mouse.wait(button='left', target_types=['up'])
-
-        print("Lower right: ")
-        mouse.wait(button='left', target_types=['down'])
-        x2, y2 = pyautogui.position()
-        mouse.wait(button='left', target_types=['up'])
-
-        target_region = (reg_x, reg_y, x2 - reg_x, y2 - reg_y)
-        
-        while completed_loops < total_loops:
-            
-            results = take_screenshot(target_region)
-            
-            for (bbox, text, prob) in results:
-                if "Favorite" in text:
-                    pyautogui.click(reg_x + 333, reg_y + 409)
-                    time.sleep(1)
-                    continue
-                elif "Confirm Episode" in text:
-                    pyautogui.click(reg_x + 333, reg_y + 409)
-                    time.sleep(1)
-                    # For absolute position (1633, 889)
-                    pyautogui.click(reg_x + 561, reg_y + 730)
-
-                    # For absolute position (1906, 1014)
-                    pyautogui.click(reg_x + 834, reg_y + 855)
-                elif "Encounter" in text:
-                    tl = bbox[0]
-                    br = bbox[2]
+        target_region = screen_grab.find_transparent_image_bounds(r'resource\test_region.png', confidence=0.85)
+        while True:
+            # if not target_region:
+            #     target_region = side_region
+            # else:
+            if target_region:
+                tl = target_region["top_left"]
+                br = target_region["bottom_right"]
+                
+                base_x = tl[0]
+                base_y = tl[1]
+                
+                base_x_2 = br[0]
+                base_y_2 = br[1]
+                offset_y = 320
+                
+                print(f"Top-Left is at: X={tl[0]}, Y={tl[1]}")
+                print(f"Bottom-Right is at: X={br[0]}, Y={br[1]}")
+                last_time = time.monotonic()
+                while count <= 3:
+                    if screen_grab.image_exists_in_region(r'resource\server_error.png', confidence=0.9):
+                        # print("error")
+                        pyautogui.press('f5')
+                        time.sleep(3)
+                        continue
                     
-                    # 2. Calculate the center relative to the screenshot
-                    center_x = (tl[0] + br[0]) // 2 # type: ignore
-                    center_y = (tl[1] + br[1]) // 2 # type: ignore
+                    if screen_grab.image_exists_in_region(r'resource\OK.png', confidence=0.8):
+                        # print("ok")
+                        time.sleep(0.5)
+                        screen_grab.click_image_in_region(r'resource\OK.png', confidence=0.8)
+                        continue
                     
-                    # 3. Add the region's origin to get absolute screen coordinates
-                    abs_x = reg_x + center_x
-                    abs_y = reg_y + center_y
-                    pyautogui.click(abs_x, abs_y)
-                    time.sleep(1)
-                elif "AUTO" in text:
-                    pyautogui.click(reg_x + 1157, reg_y + 719)
-                    time.sleep(1)
-                    # For absolute position (1135, 566)
-                    pyautogui.click(reg_x + 63, reg_y + 407)
+                    if screen_grab.image_exists_in_region(r'resource\skip.png', confidence=0.9):
+                        # print("skip")
+                        time.sleep(0.5)
+                        screen_grab.click_image_in_region(r'resource\skip.png', confidence=0.9)
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\skip_2.png', confidence=0.99):
+                        # print("skip2")
+                        time.sleep(0.5)
+                        screen_grab.click_image_in_region(r'resource\skip_2.png', confidence=0.99)
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\skip_3.png', confidence=0.99):
+                        # print("skip3")
+                        time.sleep(0.5)
+                        screen_grab.click_image_in_region(r'resource\skip_3.png', confidence=0.99)
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\return_ep.png', confidence=0.9):
+                        # print("return")
+                        time.sleep(0.5)
+                        screen_grab.click_image_in_region(r'resource\return_ep.png', confidence=0.9)
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\ep_1.png', confidence=0.99):
+                        # print("ep1")
+                        time.sleep(0.5)
+                        screen_grab.click_image_in_region(r'resource\ep_1.png', confidence=0.9)
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\ep_2.png', confidence=0.9):
+                        # print("ep2")
+                        time.sleep(0.5)
+                        screen_grab.click_image_in_region(r'resource\ep_2.png', confidence=0.9)
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\ep_3.png', confidence=0.9):
+                        # print("ep3")
+                        time.sleep(0.5)
+                        screen_grab.click_image_in_region(r'resource\ep_3.png', confidence=0.9)
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\char_frame.png'):
+                        screen_grab.click_specific_occurrence(r'resource\char_frame.png', index_to_click=0, confidence=0.85)
 
-                    # For absolute position (1946, 745)
-                    pyautogui.click(reg_x + 874, reg_y + 586)
-                elif "Summary" in text:
-                    pyautogui.click(reg_x + 886, reg_y + 656)
-                    time.sleep(1)
-                elif "Quest Results" in text:
-                    pyautogui.click(reg_x + 561, reg_y + 893)
-                    time.sleep(1)
-                elif "Quest Completed" in text:
-                    pyautogui.click(reg_x + 759, reg_y + 641)
-                    time.sleep(1)
-                    completed_loops += 1
-                    break
-
-            time.sleep(1)
     else:
         print('Is minimized')
         switch_to_window("Zen")
