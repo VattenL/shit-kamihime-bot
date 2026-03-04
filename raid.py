@@ -74,10 +74,13 @@ def main():
     check = False
     error_check = True
     if is_opened("Zen"):
-        # if not screen_grab.calibrate_screen_scale(r'resource\nutaku.png', confidence=0.95):
-        #     print("CRITICAL ERROR: Could not find the anchor image to calibrate.")
-        #     print("Please make sure the game is visible on screen!")
-        #     return
+        if screen_grab.needs_calibration():
+            if not (screen_grab.calibrate_screen_scale(r'resource\start_game.png', confidence=0.95)):
+                print("CRITICAL ERROR: Could not find the anchor image to calibrate.")
+                print("Trying with raid button...")
+                if not (screen_grab.calibrate_screen_scale(r'resource\raid_button.png', confidence=0.95)):
+                    print("Make sure the game is visible!")
+                    return
         # Pick game region
         target_region = screen_grab.find_transparent_image_bounds(r'resource\test_region.png', confidence=0.85)
         while True:
