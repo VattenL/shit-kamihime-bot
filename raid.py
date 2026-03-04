@@ -74,6 +74,10 @@ def main():
     check = False
     error_check = True
     if is_opened("Zen"):
+        # if not screen_grab.calibrate_screen_scale(r'resource\nutaku.png', confidence=0.95):
+        #     print("CRITICAL ERROR: Could not find the anchor image to calibrate.")
+        #     print("Please make sure the game is visible on screen!")
+        #     return
         # Pick game region
         target_region = screen_grab.find_transparent_image_bounds(r'resource\test_region.png', confidence=0.85)
         while True:
@@ -160,12 +164,14 @@ def main():
                     if count == 3 and not screen_grab.image_exists_in_region(r'resource\unconfirmed.png', confidence=0.95):
                         while not screen_grab.image_exists_in_region(r'resource\unconfirmed.png', confidence=0.95):
                             screen_grab.click_image_in_region(r'resource\event_reload.png', confidence=0.95)
-                            time.sleep(0.5)
+                            time.sleep(1)
                             screen_grab.click_image_in_region(r'resource\regular.png', confidence=0.95)
+                            time.sleep(2)
                         continue
                     
                     if screen_grab.image_exists_in_region(r'resource\raid_list.png', confidence=0.95):
                         # print("raid pick")
+                        count = screen_grab.count_image_occurrences_color(r'resource\battle_count.png', confidence=0.9)
                         time.sleep(0.5)
                         while screen_grab.image_exists_in_region(r'resource\unconfirmed.png', confidence=0.975):
                             time.sleep(0.5)
