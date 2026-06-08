@@ -1,5 +1,5 @@
 import pyautogui
 
 
-pyautogui.moveTo(1904, 1164)
+pyautogui.click()
 # pyautogui.moveTo(br_x, br_y)

@@ -71,6 +71,13 @@ def main():
     check = False
     no_raid_check = False
     if is_opened("Zen"):
+        if screen_grab.needs_calibration():
+            if not (screen_grab.calibrate_screen_scale(r'resource\start_game.png', confidence=0.9)):
+                print("CRITICAL ERROR: Could not find the anchor image to calibrate.")
+                print("Trying with raid button...")
+                if not (screen_grab.calibrate_screen_scale(r'resource\raid_button.png', confidence=0.9)):
+                    print("Make sure the game is visible!")
+                    return
         # Pick game region
         target_region = screen_grab.find_transparent_image_bounds(r'resource\test_region.png', confidence=0.85)
         while True:
@@ -144,7 +151,10 @@ def main():
                     time.sleep(0.5)
                     # pyautogui.click(base_x + 612, base_y + 494)
                     screen_grab.click_specific_occurrence(r'resource\eido_choose.png', index_to_click=1)
-                    time.sleep(2)
+                    time.sleep(1)
+                    continue
+                
+                if screen_grab.image_exists_in_region(r'resource\go_to_quest.png', confidence=0.9):
                     screen_grab.click_image_in_region(r'resource\go_to_quest.png', confidence=0.9)
                     time.sleep(0.5)
                     last_time = time.monotonic()

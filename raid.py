@@ -112,6 +112,8 @@ def main():
                             pyautogui.click(base_x + 10, base_y + 10)
                             time.sleep(0.5)
                             pyautogui.press('f5')
+                            time.sleep(1)
+                            pyautogui.press('enter')
                             time.sleep(3)
                         continue
                     
@@ -211,9 +213,11 @@ def main():
                         no_repeat = True
                         # pyautogui.click(base_x + 612, base_y + 494)
                         screen_grab.click_specific_occurrence(r'resource\eido_choose.png', index_to_click=1)
-                        time.sleep(2)
+                        continue
+                    
+                    if screen_grab.image_exists_in_region(r'resource\go_to_quest.png', confidence=0.9):
+                        time.sleep(1)
                         screen_grab.click_image_in_region(r'resource\go_to_quest.png', confidence=0.9)
-                        time.sleep(0.5)
                         last_time = time.monotonic()
                         continue
 
@@ -232,7 +236,6 @@ def main():
 
                     if screen_grab.image_exists_in_region(r'resource\resus.png', confidence=0.85) or screen_grab.image_exists_in_region(r'resource\continue.png', confidence=0.85):
                         # print("resus")
-                        time.sleep(0.5)
                         if screen_grab.image_exists_in_region(r'resource\resus.png', confidence=0.85):
                             screen_grab.click_image_in_region(r'resource\resus.png')
                             time.sleep(1)
@@ -255,7 +258,6 @@ def main():
                             if not check:
                                 if screen_grab.image_exists_in_region(r'resource\auto_off.png', confidence=0.9):
                                     screen_grab.click_button_x_times(r'resource\auto_off.png', 2)
-                                    time.sleep(0.5)
                                     check = True
                                 else:
                                     check = False

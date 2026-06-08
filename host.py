@@ -232,7 +232,7 @@ def main():
             if screen_grab.image_exists_in_region(r'resource\host_list.png'):
                 ap_count = screen_grab.count_image_occurrences_color(r'resource\raid_hook.png', confidence=0.85)
                 time.sleep(2)
-                if (count >= 4 and ap_count == 0) or (ap_count == 2):
+                if (ap_count > 0) and (ap_count <= 2):
                     # print(ap_count)
                     screen_grab.click_image_in_region(r'resource\down.png')
                     time.sleep(1.5)
@@ -283,6 +283,13 @@ def main():
                 while count != 7:
                     handle_host_list()
                     if count == 7:
+                        print("Over, switching to raid.py...")
+                        pyautogui.press('f5')
+                        time.sleep(2)
+                        pyautogui.press('enter')
+                        time.sleep(5)
+                        import subprocess
+                        subprocess.Popen(["python", "raid.py"])
                         return
     else:
         print('Is minimized')
