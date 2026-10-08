@@ -117,6 +117,11 @@ def main():
                             time.sleep(3)
                         continue
                     
+                    if screen_grab.image_exists_in_region(r'resource\ended.png', confidence=0.8):
+                        screen_grab.click_image_in_region(r'resource\OK.png', confidence=0.8)
+                        time.sleep(1)
+                        continue
+                    
                     if screen_grab.image_exists_in_region(r'resource\OK.png', confidence=0.9):
                         # print("ok")
                         time.sleep(0.5)
@@ -148,9 +153,11 @@ def main():
                         time.sleep(0.5)
                         continue
                     
-                    if screen_grab.image_exists_in_region(r'resource\start_game.png', confidence=0.85):
+                    if screen_grab.image_exists_in_region(r'resource\start_game.png', confidence=0.85) or screen_grab.image_exists_in_region(r'resource\logo.png', confidence=0.85):
                         error_check = True
-                        screen_grab.click_image_in_region(r'resource\start_game.png')
+                        pyautogui.moveTo(base_x + 50, base_y_2 - 50)
+                        time.sleep(5)
+                        screen_grab.click_button_x_times(r'resource\start_game.png', 5)
                         time.sleep(0.5)
                         continue
                     
@@ -234,33 +241,21 @@ def main():
                         screen_grab.click_image_in_region(r'resource\quest_list.png', confidence=0.8)
                         continue
 
-                    if screen_grab.image_exists_in_region(r'resource\resus.png', confidence=0.85) or screen_grab.image_exists_in_region(r'resource\continue.png', confidence=0.85):
-                        # print("resus")
-                        if screen_grab.image_exists_in_region(r'resource\resus.png', confidence=0.85):
-                            screen_grab.click_image_in_region(r'resource\resus.png')
-                            time.sleep(1)
-                        screen_grab.click_image_in_region(r'resource\cancel.png', confidence=0.85)
-                        time.sleep(0.5)
-                        screen_grab.click_image_in_region(r'resource\quest_list.png')
-                        count += 1
-                        continue
-
                     if screen_grab.image_exists_in_region(r'resource\in_battle.png', confidence=0.8):
                         # print("in battle")
                         time.sleep(0.5)
                         # print(last_time)
                         while screen_grab.image_exists_in_region(r'resource\in_battle.png', confidence=0.9):
-                            current_time = time.monotonic()
-                            if current_time - last_time >= 60:
-                                pyautogui.click(base_x + 50, base_y_2 - 50)
-                                last_time = time.monotonic()
-                                # print("done")
-                            if not check:
-                                if screen_grab.image_exists_in_region(r'resource\auto_off.png', confidence=0.9):
-                                    screen_grab.click_button_x_times(r'resource\auto_off.png', 2)
-                                    check = True
-                                else:
-                                    check = False
+                            if screen_grab.image_exists_in_region(r'resource\resus.png', confidence=0.80) or screen_grab.image_exists_in_region(r'resource\continue.png', confidence=0.85):
+                                # print("resus")
+                                if screen_grab.image_exists_in_region(r'resource\resus.png', confidence=0.80):
+                                    screen_grab.click_image_in_region(r'resource\resus.png')
+                                    time.sleep(1)
+                                screen_grab.click_image_in_region(r'resource\cancel.png', confidence=0.85)
+                                time.sleep(0.5)
+                                screen_grab.click_image_in_region(r'resource\quest_list.png')
+                                count += 1
+                                continue
                             if screen_grab.image_exists_in_region(r'resource\server_error.png', confidence=0.9):
                                 pyautogui.click(base_x * 2, base_y * 2)
                                 break
@@ -271,8 +266,8 @@ def main():
                             if screen_grab.image_exists_in_region(r'resource\quest_list.png', confidence=0.9):
                                 screen_grab.click_image_in_region(r'resource\quest_list.png', confidence=0.9)
                                 cancel_check = False
-                            if screen_grab.image_exists_in_region(r'resource\attack.png', confidence=0.9):
-                                screen_grab.click_image_in_region(r'resource\attack.png', confidence=0.9)
+                            # if screen_grab.image_exists_in_region(r'resource\attack.png', confidence=0.9):
+                            #     screen_grab.click_image_in_region(r'resource\attack.png', confidence=0.9)
                         continue
     else:
         print('Is minimized')

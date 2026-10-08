@@ -29,8 +29,11 @@ def get_image_files(folder: Path):
 
 
 def get_subfolders():
-    script_dir = Path(__file__).parent
-    return [f for f in sorted(script_dir.iterdir()) if f.is_dir()]
+    # The folders to pick a template set from live in the repo, not beside this
+    # tool -- `resource/` above all.
+    root = Path(__file__).resolve().parents[1]
+    return [f for f in sorted(root.iterdir())
+            if f.is_dir() and not f.name.startswith(".")]
 
 
 def simplify_ratio(w, h):

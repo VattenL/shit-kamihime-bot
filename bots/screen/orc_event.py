@@ -71,13 +71,6 @@ def main():
     check = False
     no_raid_check = False
     if is_opened("Zen"):
-        if screen_grab.needs_calibration():
-            if not (screen_grab.calibrate_screen_scale(r'resource\start_game.png', confidence=0.9)):
-                print("CRITICAL ERROR: Could not find the anchor image to calibrate.")
-                print("Trying with raid button...")
-                if not (screen_grab.calibrate_screen_scale(r'resource\raid_button.png', confidence=0.9)):
-                    print("Make sure the game is visible!")
-                    return
         # Pick game region
         target_region = screen_grab.find_transparent_image_bounds(r'resource\test_region.png', confidence=0.85)
         while True:
@@ -171,21 +164,11 @@ def main():
                     # print("in battle")
                     time.sleep(0.5)
                     # print(last_time)
-                    while screen_grab.image_exists_in_region(r'resource\in_battle.png', confidence=0.9):
-                        if not check:
-                            if screen_grab.image_exists_in_region(r'resource\auto_off.png', confidence=0.9):
-                                screen_grab.click_button_x_times(r'resource\auto_off.png', 2)
-                                time.sleep(0.5)
-                                check = True
-                            else:
-                                check = False
-                        if screen_grab.image_exists_in_region(r'resource\server_error.png', confidence=0.9):
-                            pyautogui.click(base_x * 2, base_y * 2)
-                            break
-                        elif screen_grab.image_exists_in_region(r'resource\resus.png') or screen_grab.image_exists_in_region(r'resource\continue.png', confidence=0.9):
-                            break
-                        if screen_grab.image_exists_in_region(r'resource\attack.png', confidence=0.95):
-                            screen_grab.click_image_in_region(r'resource\attack.png', confidence=0.95)
+                    if screen_grab.image_exists_in_region(r'resource\server_error.png', confidence=0.9):
+                        pyautogui.click(base_x * 2, base_y * 2)
+                        break
+                    elif screen_grab.image_exists_in_region(r'resource\resus.png') or screen_grab.image_exists_in_region(r'resource\continue.png', confidence=0.9):
+                        break
                     continue
     else:
         print('Is minimized')

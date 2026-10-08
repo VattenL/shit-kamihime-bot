@@ -31,3 +31,9 @@ tempCodeRunnerFile.py
 
 # Archived older version, its own git repo
 shit-kamihime-bot/
+
+# IDE
+.idea/
+
+# Sample / template battle scripts and old copies
+userscripts/*.txt

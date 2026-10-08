@@ -8,7 +8,23 @@ from pathlib import Path
 # This holds the scale multiplier. 1.0 means 100% (No change).
 GLOBAL_SCALE = 1.0
 
-_ENV_PATH = Path(__file__).parent / ".env"
+# Repo root, two levels up from bots/screen/.
+ROOT = Path(__file__).resolve().parents[2]
+
+_ENV_PATH = ROOT / ".env"
+
+
+def _template(path):
+    r"""Resolve a template path against the REPO, not the shell.
+
+    Every bot names its images as `resource\foo.png`, and a relative path is
+    resolved against the current working directory -- so the same call found
+    the image when run from the repo root and silently found nothing (the read
+    returns None, which reads as "button not on screen") from anywhere else.
+    Anchoring to ROOT makes where you launched from stop mattering.
+    """
+    p = Path(str(path).replace("\\", "/"))
+    return str(p if p.is_absolute() else ROOT / p)
 
 def _get_screen_resolution():
     """Returns the current primary screen resolution as a 'WxH' string."""
@@ -118,7 +134,7 @@ def calibrate_screen_scale(anchor_image_path, confidence=0.8):
     global GLOBAL_SCALE
     print(f"Calibrating screen scale using '{anchor_image_path}'...")
 
-    template_color = cv2.imread(anchor_image_path, cv2.IMREAD_COLOR)
+    template_color = cv2.imread(_template(anchor_image_path), cv2.IMREAD_COLOR)
     if template_color is None:
         print(f"  Error: Could not load anchor image '{anchor_image_path}'")
         return False
@@ -193,7 +209,7 @@ def calibrate_screen_scale_transparent(anchor_image_path, confidence=0.8):
     global GLOBAL_SCALE
     print(f"Calibrating screen scale (transparent) using '{anchor_image_path}'...")
 
-    template_bgra = cv2.imread(anchor_image_path, cv2.IMREAD_UNCHANGED)
+    template_bgra = cv2.imread(_template(anchor_image_path), cv2.IMREAD_UNCHANGED)
     if template_bgra is None:
         print(f"  Error: Could not load anchor image '{anchor_image_path}'")
         return False
@@ -225,6 +241,7 @@ def calibrate_screen_scale_transparent(anchor_image_path, confidence=0.8):
             cv2.TM_CCOEFF_NORMED,
             mask=alpha_mask
         )
+        result = _drop_nonfinite(result)
         _, max_val, _, _ = cv2.minMaxLoc(result)
         return float(max_val)
 
@@ -258,13 +275,42 @@ def calibrate_screen_scale_transparent(anchor_image_path, confidence=0.8):
 
 
 # --- CORE FUNCTIONS ---
+def _drop_nonfinite(result):
+    """Masked TM_CCOEFF_NORMED divides by zero over flat screen areas and yields
+    inf/NaN there. minMaxLoc then reports inf as the best score, which passes
+    any confidence -- a "match" on a blank patch. Zero them out instead."""
+    return np.nan_to_num(result, nan=0.0, posinf=0.0, neginf=0.0)
+
+def _group_matches(rectangles):
+    """Merge overlapping hit boxes and return them in reading order.
+
+    groupRectangles rejects any cluster of groupThreshold boxes or fewer, so with
+    threshold 1 a match where only one pixel cleared the confidence vanished
+    (undercounts). Listing every box twice turns a lone hit into a cluster of
+    two; real clusters average out the same.
+
+    Its output order isn't guaranteed either, and index_to_click (e.g. -1 for
+    the last raid_hook) assumes top-to-bottom, left-to-right. Boxes within half
+    a box height of each other count as one row so 1px jitter can't reorder it.
+    """
+    grouped, _ = cv2.groupRectangles(rectangles * 2, groupThreshold=1, eps=0.2)
+    boxes = sorted((tuple(int(v) for v in r) for r in grouped), key=lambda r: (r[1], r[0]))
+    ordered, row = [], []
+    for box in boxes:
+        if row and box[1] - row[0][1] > box[3] // 2:
+            ordered += sorted(row)  # (x, y, w, h) tuples sort by x first
+            row = []
+        row.append(box)
+    ordered += sorted(row)
+    return ordered
+
 def find_transparent_image_bounds(template_path=r'resource\game_frame.png', confidence=0.8):
     with mss.mss() as sct:
         monitor = sct.monitors[1]
         screen = np.array(sct.grab(monitor))
         screen = cv2.cvtColor(screen, cv2.COLOR_BGRA2BGR)
 
-        template_bgra = cv2.imread(template_path, cv2.IMREAD_UNCHANGED)
+        template_bgra = cv2.imread(_template(template_path), cv2.IMREAD_UNCHANGED)
 
         if template_bgra is None:
             print(f"Error: Could not load '{template_path}'")
@@ -286,6 +332,7 @@ def find_transparent_image_bounds(template_path=r'resource\game_frame.png', conf
         alpha_mask = template_bgra[:, :, 3]
 
         result = cv2.matchTemplate(screen, template_color, cv2.TM_CCOEFF_NORMED, mask=alpha_mask)
+        result = _drop_nonfinite(result)
         min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(result)
 
         if max_val >= confidence:
@@ -322,7 +369,7 @@ def click_button_x_times(template_path, x, confidence=0.8):
         screen_chunk = np.array(sct.grab(mss_region))
         screen_color = cv2.cvtColor(screen_chunk, cv2.COLOR_BGRA2BGR)
 
-        template_color = cv2.imread(template_path, cv2.IMREAD_COLOR)
+        template_color = cv2.imread(_template(template_path), cv2.IMREAD_COLOR)
 
         if template_color is None:
             print(f"Error: Could not load '{template_path}'")
@@ -370,7 +417,7 @@ def image_exists_in_region(template_path, confidence=0.7):
         screen_chunk = np.array(sct.grab(mss_region))
         screen_color = cv2.cvtColor(screen_chunk, cv2.COLOR_BGRA2BGR)
 
-        template_color = cv2.imread(template_path, cv2.IMREAD_COLOR)
+        template_color = cv2.imread(_template(template_path), cv2.IMREAD_COLOR)
 
         if template_color is None:
             print(f"Error: Could not load '{template_path}'")
@@ -394,7 +441,7 @@ def click_image_in_region(template_path, confidence=0.8):
         screen_chunk = np.array(sct.grab(mss_region))
         screen_color = cv2.cvtColor(screen_chunk, cv2.COLOR_BGRA2BGR)
 
-        template_color = cv2.imread(template_path, cv2.IMREAD_COLOR)
+        template_color = cv2.imread(_template(template_path), cv2.IMREAD_COLOR)
 
         if template_color is None:
             print(f"Error: Could not load '{template_path}'")
@@ -427,7 +474,7 @@ def count_image_occurrences_color(template_path, confidence=0.8):
         screen_chunk = np.array(sct.grab(monitor))
         screen_color = cv2.cvtColor(screen_chunk, cv2.COLOR_BGRA2BGR)
 
-        template_color = cv2.imread(template_path, 1)
+        template_color = cv2.imread(_template(template_path), 1)
 
         if template_color is None:
             print(f"Error: Could not load '{template_path}'")
@@ -453,7 +500,7 @@ def count_image_occurrences_color(template_path, confidence=0.8):
         for p in points:
             rectangles.append([int(p[0]), int(p[1]), w, h])
 
-        rectangles, _ = cv2.groupRectangles(rectangles, groupThreshold=1, eps=0.2)
+        rectangles = _group_matches(rectangles)
 
         return len(rectangles)
 
@@ -463,7 +510,7 @@ def click_specific_occurrence(template_path, index_to_click=0, confidence=0.8):
         screen_chunk = np.array(sct.grab(monitor))
         screen_color = cv2.cvtColor(screen_chunk, cv2.COLOR_BGRA2BGR)
 
-        template_color = cv2.imread(template_path, 1)
+        template_color = cv2.imread(_template(template_path), 1)
 
         if template_color is None:
             print(f"Error: Could not load '{template_path}'")
@@ -490,9 +537,9 @@ def click_specific_occurrence(template_path, index_to_click=0, confidence=0.8):
         for p in points:
             rectangles.append([int(p[0]), int(p[1]), w, h])
 
-        rectangles, _ = cv2.groupRectangles(rectangles, groupThreshold=1, eps=0.2)
+        rectangles = _group_matches(rectangles)
 
-        if index_to_click >= len(rectangles):
+        if not -len(rectangles) <= index_to_click < len(rectangles):
             return False
 
         target_rect = rectangles[index_to_click]
