@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv*/
+venv/
+.ruff_cache/
+.pytest_cache/
+
+# Secrets / local config
+.env
+.env.*
+
+# Runtime state
+last_status.json
+
+# API sniffer output — contains live session tokens and cookies
+api_dumps/
+.sniff-profile/
+.sniff-cmd.js
+.sniff-out.json
+.playwright-mcp/
+
+# Editor / build
+.vscode/
+.dist/
+
+# Scratch
+*.bak
+*.orig
+tempCodeRunnerFile.py
+
+# Archived older version, its own git repo
+shit-kamihime-bot/
