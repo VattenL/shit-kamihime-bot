@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name         Kamihime Ability Bypass
 // @namespace    local.kamihime.tools
-// @version      2.2.1
+// @version      2.2.5
 // @description  Use ready abilities by color priority, then attack each turn.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
+// @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
 // @run-at       document-idle
 // @grant        none
 // @sandbox      raw
@@ -130,6 +131,15 @@
   const battleWorld = () => kh.createInstance('battleWorld');
   const isRebuilding = () => {
     try { return battleWorld().isReloaded() === true; } catch (_) { return false; }
+  };
+
+  // The result screen (q_003_1) keeps the battle's getBattleId(), the #!battle
+  // hash and battleWorld.characterAbilityList; only the router fragment moves.
+  // A hold that missed it kept POSTing /start on a claimed battle (500).
+  const onResultRoute = () => {
+    try {
+      return /^quest\/q_003/.test(String(kh.createInstance('router').getCurrentFragment?.() || ''));
+    } catch (_) { return false; }
   };
 
   // A scene that merely exists is not a battle we can act in: mid-rebuild, or a
@@ -337,8 +347,15 @@
     return members.length > 0 && members.every((member) => Number(member.hp || 0) <= 0);
   };
 
+  // A dead enemy's slot comes back as {} or [], not hp 0 (the client's
+  // _checkEnemiesDownConditions). A finished raid's /start also reports the
+  // party at full HP, so 'revived' is only read with an enemy still up and
+  // after the unverified check.
+  const enemyDown = (e) => e == null || typeof e !== 'object' || !Object.keys(e).length
+    || (e.hp != null && Number(e.hp) <= 0);
+
   // Whether a raid we can no longer act in has ended, and how:
-  //   'enemy-dead'     -- every enemy is at 0 HP; somebody finished it.
+  //   'enemy-dead'     -- every enemy slot is empty or at 0 HP; somebody finished it.
   //   'result-pending' -- a new unverified result appeared since the hold began.
   //                       The raid is over; the server does not say who won.
   //   'expired'        -- the raid timer ran out with the boss alive.
@@ -349,14 +366,17 @@
   // (a defeat reported by scenario command alone): "alive" would then be true
   // from the first check and bounce straight back into the fight.
   const raidVerdict = async (questType, baseline, watchRevive) => {
+    if (onResultRoute()) return 'result-screen';
     let fresh = null;
     try { fresh = unwrap(await new kh.Api.InABattles().getStart(questType)); } catch (_) {}
+    let revived = false;
     if (fresh) {
-      const enemies = (fresh.enemy || []).filter((e) => e && e.hp != null);
-      if (enemies.length && enemies.every((e) => Number(e.hp) <= 0)) return 'enemy-dead';
+      const enemies = Array.isArray(fresh.enemy) ? fresh.enemy : [];
+      if (enemies.length && enemies.every(enemyDown)) return 'enemy-dead';
       const secs = Number(fresh.raid_info?.time_left?.seconds ?? fresh.time_left?.seconds);
       if (Number.isFinite(secs) && secs <= 0) return 'expired';
-      if (watchRevive && !partyWiped(fresh) && fresh.can_action !== false) return 'revived';
+      revived = watchRevive && !partyWiped(fresh) && fresh.can_action !== false
+        && enemies.some((e) => !enemyDown(e));
     }
     const info = await questInfo();
     if (info && baseline) {
@@ -368,7 +388,7 @@
         return 'result-pending';
       }
     }
-    return null;
+    return revived ? 'revived' : null;
   };
 
   /**
@@ -394,10 +414,24 @@
     let supportAt = lastSupportAt;
     console.info('[Kamihime] party down in raid', battleId, '- holding until the raid ends');
 
-    while (Date.now() < deadline) {
-      await sleep(CONFIG.holdReloadMs);
+    // Checked every second, not once per holdReloadMs: the hoster gives a new
+    // battle 45s to be claimed. A reload's rebuild shows no battle scene for a
+    // while.
+    let goneSince = null;
+    const leftBattle = () => {
       const scene = activeScene();
-      if (!scene || scene.getBattleId() !== battleId) { hold.over = 'left'; break; }
+      if (scene && scene.getBattleId() === battleId && !onResultRoute()) {
+        goneSince = null;
+        return false;
+      }
+      goneSince = goneSince ?? Date.now();
+      const grace = !scene && isRebuilding() ? CONFIG.holdRebuildWaitMs : 3000;
+      return Date.now() - goneSince >= grace;
+    };
+    while (Date.now() < deadline) {
+      const wakeAt = Date.now() + CONFIG.holdReloadMs;
+      while (Date.now() < wakeAt && !leftBattle()) await sleep(1000);
+      if (leftBattle()) { hold.over = onResultRoute() ? 'result-screen' : 'left'; break; }
       if (isRebuilding()) continue;
       hold.checks += 1;
       hold.lastCheck = Date.now();
@@ -419,7 +453,7 @@
   };
 
   // Verdicts after which the raid is finished server-side.
-  const HOLD_FINISHED = ['enemy-dead', 'result-pending', 'expired'];
+  const HOLD_FINISHED = ['enemy-dead', 'result-pending', 'expired', 'result-screen'];
 
   // Terminal battles. A raid defeat keeps the battle open for the rescue flow:
   // rebuild the scene and hold until the raid ends, then walk out. Everything
@@ -446,11 +480,11 @@
       out.live = false;
       // Rebuild once more so the client draws the finished battle's end screen,
       // then leave through it the normal way.
-      if (activeScene()) {
+      if (activeScene() && !onResultRoute()) {
         try { doReload(); } catch (_) {}
         await waitRebuilt(CONFIG.holdRebuildWaitMs);
       }
-      if (CONFIG.exitOnFinish && activeScene()) out.exit = await exitBattle();
+      if (CONFIG.exitOnFinish && activeScene() && !onResultRoute()) out.exit = await exitBattle();
       return out;
     }
     if (CONFIG.exitOnFinish) out.exit = await exitBattle();
@@ -1154,7 +1188,7 @@
       // The raid died with us on the bench: that is the win the hoster waits for.
       // 'result-pending' is counted the same way -- the raid is over and the
       // result screen is the next thing either way.
-      if (over === 'enemy-dead' || over === 'result-pending') {
+      if (over === 'enemy-dead' || over === 'result-pending' || over === 'result-screen') {
         result.won = true;
         result.wonAfterDefeat = over;
       } else if (over === 'expired') {

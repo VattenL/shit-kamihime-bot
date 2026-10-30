@@ -1,59 +1,16 @@
 // ==UserScript==
-// @name         Kamihime Raid Runner
+// @name         Kamihime Leecher
 // @namespace    local.kamihime.tools
-// @version      1.0.0
-// @description  API-driven port of bots/screen/raid.py -- keeps three raid requests in flight, joins from the regular tab, supervises the fight, confirms the results.
+// @version      2.3.1
+// @description  Joins raid requests from the regular tab by driving the real screens (q_006 -> q_009 -> battle), keeps up to the server limit (5) in flight and claims their results. Userscript port of bots/screen/raid.py.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
+// @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/top/app.html*
+// @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
+// @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/top/app.html*
 // @run-at       document-idle
 // @grant        none
 // @sandbox      raw
 // ==/UserScript==
-
-/*
- * What this is
- * ------------
- * raid.py drove the raid loop by matching PNGs against the screen and moving the
- * mouse. Every one of those matches is a question the game can be asked directly,
- * and every click is a call the game already makes itself, so this script asks and
- * calls instead. No pixels, no cursor, no window focus, no calibration.
- *
- * Two ways to join, CONFIG.useScreens:
- *   true  (default) -- walk the real screens. The row on the raid-request list is
- *                      pressed, the support summon picked, Go to Quest pressed,
- *                      and every confirmation the client raises answered. The
- *                      game keeps making its own calls, so nothing can be
- *                      refused for a precondition this script skipped. Same path
- *                      raid.py clicked through, minus the mouse.
- *   false           -- POST the join directly. Fewer moving parts, but the
- *                      client's own checks never run.
- *
- * raid.py                                   here
- * ------------------------------------------------------------------------------
- * server_error.png -> click, F5, enter      API throws N times -> location.reload()
- * start_game.png / logo.png -> click x5     init() waits for kh + cc
- * unconfirmed.png + batch_check.png         confirmAllBattleResults()
- * battle_count.png occurrence count         entries.filter(is_joined).length
- * bp.png occurrence index = count           row #inFlight on screen (positional)
- * eido_pick.png / eido_choose.png #1        supporter panel #1, touched
- * go_to_quest.png                           party_change/btn_blue
- * refill.png -> use.png -> OK.png           CONFIG.refillBp (off; see below)
- * no_raid.png -> event_reload + regular     just re-fetch the list
- * result.png -> return.png                  leaveBattleToRaidList()
- * in_battle.png supervise loop              waitForBattle(), same ability script
- * cancel.png / quest_list.png latches       gone -- there is no popup to dismiss
- *
- * Division of labour is unchanged: this script joins, leaves and confirms. The
- * fighting is kamihime_ability_priority.user.js, exactly as it was for raid.py.
- *
- * Two deliberate departures from raid.py:
- *   - raid.py tracked `count` with latches (+1 on leaving a battle, -1 on a
- *     result, recount from icons on the list screen), and its `while count <= 3`
- *     dead-ends into a hot spin once count reaches 4. In-flight is recomputed from
- *     the list every tick here, so it cannot drift and cannot wedge.
- *   - raid.py pressed Use on every refill popup it saw. Spending items unattended
- *     against a guessed item id is not something a port should start doing, so
- *     CONFIG.refillBp is off until the ids are confirmed on your account.
- */
 
 (() => {
   'use strict';
@@ -61,69 +18,124 @@
   if (window.__khRaidInstalled) return;
   window.__khRaidInstalled = true;
 
+  // A reload lands on components-pc/top/app.html, its own page. When a run is
+  // to resume, press Start Game there (touch-enabled once the intro has
+  // played; it goes on to game/app.html) and do nothing else.
+  if (location.pathname.includes('/components-pc/top/')) {
+    let resume = null;
+    try { resume = localStorage.getItem('khRaid.running'); } catch (_) { resume = null; }
+    if (!resume) return;
+    const gameStart = () => {
+      let hit = null;
+      const walk = (n) => {
+        if (!n || hit) return;
+        if (n._name === 'top_btn_gamestart_mouse_over') { hit = n; return; }
+        (n.getChildren?.() || []).forEach(walk);
+      };
+      walk(typeof cc !== 'undefined' ? cc.director?.getRunningScene?.() : null);
+      return hit && hit.isVisible?.() !== false && hit.isTouchEnabled?.() !== false ? hit : null;
+    };
+    const press = (w) => {
+      try { w.extractCurrentTouchEvent().emulateTouchEnded(); return true; } catch (_) { /* fall through */ }
+      try {
+        if (typeof w._touchEventSelector === 'function') {
+          w._touchEventSelector.call(w._touchEventListener, w, ccui.Widget.TOUCH_ENDED);
+          return true;
+        }
+      } catch (_) { /* fall through */ }
+      return false;
+    };
+    const since = Date.now();
+    let pressedAt = 0;
+    const timer = setInterval(() => {
+      if (Date.now() - since > 3 * 60 * 1000) { clearInterval(timer); return; }
+      const w = gameStart();
+      if (!w || Date.now() - pressedAt < 10000 || !press(w)) return;
+      pressedAt = Date.now();
+      console.info('[raid runner] resuming: pressed Start Game');
+    }, 2000);
+    return;
+  }
+
   // ---------------------------------------------------------------- config --
 
   const CONFIG = {
-    // raid.py's hardcoded 3: how many raid requests to keep alive at once.
-    maxConcurrentRaids: 3,
-
-    // Which raid to join, out of the ones the list offers. 'positional' is
-    // raid.py's rule verbatim -- it clicked the bp.png icon at index `count`,
-    // i.e. the (in-flight + 1)th joinable row, in the order the server listed
-    // them. Nothing about the enemy was read. 'weakest' joins the raid closest
-    // to death instead (more kill credit, different behaviour).
+    // null = the server's max_battle_count (5 on 2026-10-17; raid.py had 3).
+    // A number caps it lower. The fallback is used when the server won't say.
+    maxConcurrentRaids: null,
+    fallbackMaxRaids: 3,
+    // 'positional' (raid.py: the (in-flight + 1)th joinable row, server order)
+    // or 'weakest' (lowest boss HP).
     pick: 'positional',
-
-    // raid.py clicked eido_choose.png occurrence 1, the second support summon in
-    // the list. Kept as-is. Falls back to the first if the list is shorter.
-    summonIndex: 1,
-
-    // How a raid is actually joined.
-    //   true  -- walk the real screens: press the row on the raid-request list,
-    //            pick the support summon, press Go to Quest, confirm whatever
-    //            the client raises. This is raid.py's own path, just driven
-    //            through the widgets instead of the mouse, and it is the default
-    //            because the client refuses a raw joinBattle whose preconditions
-    //            it has not run itself (the same wall the hoster hit).
-    //   false -- POST the join directly (PUT /a_parties then POST /a_battles).
+    // 0 = own support, 1 = first friend (raid.py's eido_choose occurrence 1).
+    supporterIndex: 1,
+    // Real screens (q_006 row -> q_009 -> Go to Quest) rather than the join API,
+    // so the client runs its own checks and restores the last party/summon.
     useScreens: true,
-
-    // Screen walking is slower than an API call by design: every press has to
-    // land after the widget it targets has finished animating in.
+    // Wiped party: true leaves the raid joined and goes on joining (raid.py
+    // bailed out the same way); false sits in the ability script's hold until
+    // the raid ends.
+    leaveOnHold: true,
+    // BP refill through /a_items (bp_gain), before each join, just enough for
+    // that raid. Off: rows that cost more BP than is on hand are skipped. Only
+    // the listed item_ids are used, in this order: 9 Energy Seed (+1 BP each).
+    // 8 Energy Leaf is left out (scarce).
+    refillBp: true,
+    refillItemIds: [9],
+    maxRefillsPerRun: 1000,
+    screenDwellMs: 1400,
+    // A widget pressed while its popup animates in swallows the touch.
+    stepDelayMs: 900,
     walkStepDelayMs: 1200,
-    setupWaitMs: 25 * 1000,    // row press -> support-summon screen
-    confirmWaitMs: 25 * 1000,  // Go to Quest -> join response / battle scene
-
-    // Regular tab only. raid.py's event_reload.png/regular.png pair existed to
-    // re-draw the list, not to host event raids, and no event path is ported.
-    raidKind: 'raid_request',
-
-    // BP refill. raid.py always pressed Use; the item ids are account-specific
-    // (a_item_id) and only item_id is stable, so this stays off until the list
-    // below is confirmed. Leave the list empty to allow any bp_gain item.
-    refillBp: false,
-    refillItemIds: [],
-    maxRefillsPerRun: 4,
-
-    // Pacing. Flat sleeps are their own fingerprint, so every wait is jittered by
-    // up to 100% the way the API bots do it.
-    pollMs: 3000,          // idle tick
-    stepDelayMs: 700,      // between two presses/calls in one step
-    screenDwellMs: 1500,   // after a navigate, before reading the scene
-    listIdleMs: 8000,      // nothing joinable / all slots full
+    // Row touch -> q_009 built.
+    setupWaitMs: 20000,
+    // Go to Quest -> join response and every confirm after it.
+    confirmWaitMs: 15000,
+    battleAppearMs: 45000,
     battleTimeoutMs: 12 * 60 * 1000,
-    engageWaitMs: 45 * 1000,   // ability script has this long to claim a battle
-    fightNoteMs: 30 * 1000,    // how often a long fight says it is still going
-    unattendedGraceMs: 20 * 1000,
-    leaveBattleMs: 60 * 1000,
-    leaveBattlePresses: 6,
-    maxPressesPerButton: 4,
-    maxCanvasTaps: 6,
-
-    // raid.py's server_error.png branch: click, F5, enter. Same idea, minus the
-    // one-shot latch -- the counter resets on any successful tick.
+    // In battle, the raid timer is read this often; under raidLeaveBelowS left
+    // the run navigates back to the raid list and joins the next.
+    raidTimerCheckMs: 60 * 1000,
+    raidLeaveBelowS: 60,
+    // A reload swaps the scene out, so one miss isn't a departure.
+    leftGraceMs: 4000,
+    // The ability script polls every second; past this it isn't coming.
+    engageWaitMs: 45000,
+    // A Script/Auto switch or a reload aborts and the next poll re-enters.
+    abortedGraceMs: 8000,
+    fightNoteMs: 15000,
+    leaveBattleMs: 90000,
+    leaveBattlePresses: 10,
+    resultScreenWaitMs: 20000,
+    maxPressesPerButton: 3,
+    maxCanvasTaps: 2,
+    pollMs: 3000,
+    // Nothing joinable or every slot busy.
+    listIdleMs: 8000,
+    // raid.py's server_error branch (F5). Reset by any good tick.
     reloadOnError: true,
-    errorsBeforeReload: 5
+    errorsBeforeReload: 5,
+    // Battles in a row that never finished (not-engaged, timeout, ...) before
+    // the run stops rather than burning BP on raids nothing fights.
+    maxStuckInARow: 2,
+    // The Quest loop's fix (ability script 1.15.2): presses during a slow
+    // navigation hit the server's lock-wait error every 20-30 runs. Nothing is
+    // pressed until the screen (navigations included) has been still this
+    // long, and the same button not again within repressMs.
+    settleMs: 2000,
+    repressMs: 10000,
+    // The ability script walks out of a finished battle itself; pressing
+    // alongside it doubled the navigations. Pressed for only past this.
+    exitGraceMs: 20000,
+    // After a session error the client leaves every request unanswered.
+    apiTimeoutMs: 30000,
+    // While running, the ability script's abilityDelayMs / afterAttackDelayMs
+    // become a fresh random value in this range at every read.
+    abilityDelayMinMs: 3000,
+    abilityDelayMaxMs: 6700,
+    // Start again after a reload (error popup OK, errorsBeforeReload). A Stop
+    // by hand or a stop with a reason doesn't resume.
+    resumeAfterReload: true
   };
 
   // --------------------------------------------------------- runtime state --
@@ -131,12 +143,11 @@
   const state = {
     running: false, abort: false, phase: 'idle',
     joined: 0, confirmed: 0, fought: 0,
-    inFlight: 0, listed: 0,
+    inFlight: 0, unclaimed: 0, maxJoin: null, listed: 0,
     inBattle: false, battleId: null,
-    // null until the raid-request list has been asked for once; false once it
-    // has answered with something this script cannot read.
+    // null until the list was asked for; false once it failed.
     apiList: null,
-    errors: 0
+    errors: 0, stuck: 0
   };
   const els = {};
 
@@ -145,22 +156,33 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const jitter = (base) => base + Math.random() * base;
   const nap = (base) => sleep(jitter(base));
+  const waitFor = async (pred, ms) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (pred()) return true;
+      await sleep(250);
+    }
+    return pred();
+  };
 
   const api = () => kh.createInstance('apiABattles');
-  const unwrap = (res) => res?.body ?? res;
-  const httpGet = async (url, json) =>
-    unwrap(await api()._http.get(json ? { url, json } : { url }));
-  const httpPost = async (url, json) =>
-    unwrap(await api()._http.post(json ? { url, json } : { url }));
-
-  // The client's own method if this bundle has it, the raw endpoint if not. The
-  // raid-request and unverified lists were never captured in a sniffer session,
-  // so both routes are kept: whichever the bundle answers on is the right one.
-  const callApi = async (method, args, url, json) => {
-    const inst = api();
-    if (typeof inst[method] === 'function') return unwrap(await inst[method](...args));
-    return json === undefined ? await httpGet(url) : await httpGet(url, json);
+  const apiReady = () => {
+    try {
+      return typeof kh !== 'undefined' && !!kh.createInstance('apiABattles')
+        && !!kh.createInstance('aQuestInfo');
+    } catch (_) { return false; }
   };
+  const unwrap = (res) => res?.body ?? res;
+  // A hang becomes an error, so errorsBeforeReload can act on it.
+  const timed = (promise, what) => Promise.race([
+    Promise.resolve(promise),
+    new Promise((_, reject) => setTimeout(() => reject(
+      new Error(`${what}: no answer in ${CONFIG.apiTimeoutMs / 1000}s`)), CONFIG.apiTimeoutMs))
+  ]);
+  const httpGet = async (url, json) =>
+    unwrap(await timed(api()._http.get(json ? { url, json } : { url }), url));
+  const httpPost = async (url, json) =>
+    unwrap(await timed(api()._http.post(json ? { url, json } : { url }), url));
 
   // ------------------------------------------------------------------ data --
 
@@ -171,55 +193,69 @@
   const supporters = async (elementType) =>
     (await httpGet('/a_summons/supporters', { element_type: elementType }))?.data || [];
 
-  // raid.py: raid_list.png / no_raid.png -- the joinable list behind the regular tab.
+  // The client's methods also call Monitor.checkPath(n); a raw GET skips it.
+  // -> { data, max_record_count, unverified_battle_exist, history_battle_exist,
+  //      can_challenge_rescue_release }
   const raidRequests = async () =>
-    await callApi('getRaidRequestList', [], '/a_battles', { kind: CONFIG.raidKind });
+    unwrap(await timed(api().getRaidRequestList(), 'raid request list'));
 
-  // raid.py: unconfirmed.png -- finished raids whose result was never claimed.
-  const unverified = async () =>
-    await callApi('getUnverifiedList', [], '/a_battles', { kind: 'unverified' });
+  const entriesOf = (payload) =>
+    (Array.isArray(payload?.data) ? payload.data : []).filter((e) => e && typeof e === 'object');
 
-  // raid.py: batch_check.png -- claim every pending result in one call.
-  const confirmAllResults = async () => {
-    const inst = api();
-    if (typeof inst.confirmAllBattleResults === 'function') {
-      return unwrap(await inst.confirmAllBattleResults());
-    }
-    return await httpPost('/a_battles/results');
+  // What _touchRaidPanel checks: getJoinCount() (help_raid_ids plus own raids
+  // and highraids) >= max_battle_count raises popupReachedRaidMax;
+  // help_unverified_count + that >= max raises the unconfirmed list, so an
+  // unclaimed result holds a slot. A raid others finish moves from
+  // help_raid_ids to help_unverified_count. force: aQuestInfo caches its fetch.
+  const joinInfo = async () => {
+    const info = kh.createInstance('aQuestInfo');
+    await timed(info.get(true), 'quest info');
+    const raw = info.getRawData?.() || {};
+    return {
+      count: info.getJoinCount?.() ?? null,
+      max: info.getMaxJoinCount?.() ?? raw.max_battle_count ?? null,
+      unclaimed: Number(raw.help_unverified_count) || 0
+    };
   };
 
-  // The game's own pre-join BP check (GET /a_battles/{id}).
-  const checkBattlePoint = async (battleId) =>
-    await callApi('getCheckUserBattlePoint', [battleId], `/a_battles/${battleId}`);
+  // raid.py: unconfirmed.png -> batch_check.png.
+  const unverifiedResults = async () =>
+    entriesOf(unwrap(await timed(api().getUnverifiedList(), 'unverified list')));
 
-  // POST /a_battles/{id} -- the join itself.
-  const joinBattle = async (battleId, summonId, partyId, questType, elementType) => {
-    const inst = api();
-    if (typeof inst.joinBattle === 'function') {
-      return unwrap(await inst.joinBattle(battleId, summonId, partyId, questType, elementType));
+  const claimPendingResults = async () => {
+    let pending = [];
+    try { pending = await unverifiedResults(); } catch (_) { return 0; }
+    if (!pending.length) return 0;
+    try {
+      const inst = api();
+      if (typeof inst.confirmAllBattleResults === 'function') {
+        await timed(inst.confirmAllBattleResults(), 'claim results');
+      } else await httpPost('/a_battles/results');
+    } catch (err) {
+      log(`  claiming ${pending.length} result(s) failed: ${String(err).slice(0, 100)}`, 'err');
+      return 0;
     }
-    return await httpPost(`/a_battles/${battleId}`, {
-      support_a_summon_id: summonId,
-      a_party_id: partyId,
-      quest_type: questType,
-      support_summon_tab_element_type: elementType
-    });
+    state.confirmed += pending.length;
+    log(`  claimed ${pending.length} pending result(s)`, 'ok');
+    return pending.length;
   };
+
+  // q_009's _startRaid: joinBattle(a_battle_id, a_summon_id, a_party_id,
+  // quest_type, support_summon_tab_element_type).
+  const joinBattle = async (battleId, summonId, partyId, questType, elementType) =>
+    unwrap(await timed(api().joinBattle(battleId, summonId, partyId, questType, elementType),
+      'join'));
 
   const selectParty = async (partyId) =>
-    unwrap(await kh.createInstance('apiAParties').changeDeck(partyId));
+    unwrap(await timed(kh.createInstance('apiAParties').changeDeck(partyId), 'party'));
 
-  /**
-   * When the screens drive the flow, the CLIENT makes the join call, so this
-   * script never sees its response -- and that response is the only place a
-   * refusal shows up. The server answers 200 with a cannot_progress_info body
-   * when the join cannot happen, and the client then simply does not navigate.
-   * By "am I in a battle" alone a refusal is indistinguishable from a slow
-   * start, so the post is observed instead.
-   */
-  const lastJoin = { battleId: null, body: null, at: 0 };
-  const resetLastJoin = () => { lastJoin.battleId = null; lastJoin.body = null; lastJoin.at = 0; };
+  // With screens, the client makes the join; only its response shows a refusal
+  // (200 + cannot_progress_info: already_participants_max, already_finished,
+  // has_unconfirmed_battle, does_not_have_enough_bp, challenge_limit_reached*).
+  const lastJoin = { battleId: null, body: null };
+  const resetLastJoin = () => { lastJoin.battleId = null; lastJoin.body = null; };
 
+  // Singletons are rebuilt on navigation: re-arm before every join.
   function watchJoins() {
     const http = api()._http;
     if (http.__khRaidWatch) return;
@@ -227,77 +263,76 @@
     const post = http.post.bind(http);
     http.post = function (req, mode) {
       const url = typeof req === 'string' ? req : req?.url;
-      // POST /a_battles/{id} is the join; anything deeper (/ability, /attack,
-      // /result) belongs to the ability script and is not one.
+      // Deeper paths (/ability, /attack, /stamp) are the ability script's.
       const match = typeof url === 'string' && url.match(/^\/a_battles\/(\d+)$/);
       const out = post(req, mode);
       if (match) {
         resetLastJoin();
         lastJoin.battleId = Number(match[1]);
-        lastJoin.at = Date.now();
-        // A Q promise is thenable, so this works without pulling in Q itself.
+        // Q promises are thenable.
         Promise.resolve(out).then((res) => { lastJoin.body = unwrap(res); }, () => {});
       }
       return out;
     };
   }
 
-  // GET /a_battles?json={"kind":...} answers
-  // { data, max_record_count, unverified_battle_exist, history_battle_exist }.
-  const entriesOf = (payload) => {
-    if (Array.isArray(payload?.data)) return payload.data.filter((e) => e && typeof e === 'object');
-    if (Array.isArray(payload)) return payload.filter((e) => e && typeof e === 'object');
-    return [];
-  };
-
   // ------------------------------------------------------------- BP refill --
 
-  const bpGainItems = async () => {
-    const inst = kh.createInstance('apiAItems');
-    if (typeof inst.getBpGain === 'function') return unwrap(await inst.getBpGain())?.data || [];
-    return unwrap(await httpGet('/a_items', { type: 'bp_gain' }))?.data || [];
-  };
+  const bpGainItems = async () =>
+    unwrap(await timed(kh.createInstance('apiAItems').getBpGain(), 'BP items'))?.data || [];
 
   const useItem = async (aItemId, num = 1) =>
-    unwrap(await kh.createInstance('apiAItems').useItem(aItemId, num));
+    unwrap(await timed(kh.createInstance('apiAItems').useItem(aItemId, num), 'use item'));
 
-  // raid.py: refill.png -> use.png -> OK.png. Returns the BP actually on hand.
+  // The client caches quest points; after an item used through the API its own
+  // checks still see the old BP. Its scenes clear the cache this way on enter.
+  const clearBpCache = () => {
+    try { kh.createInstance('myselfInfoRepository').clearQuestPointCache(); } catch (_) {}
+  };
+
+  // Returns BP on hand afterwards. `budget` is per run.
   async function ensureBp(cost, budget) {
     let pts = await questPoints();
-    if ((pts.bp ?? 0) >= cost || !CONFIG.refillBp) return pts.bp ?? 0;
-
-    const items = (await bpGainItems()).filter((i) =>
-      !CONFIG.refillItemIds.length || CONFIG.refillItemIds.includes(i.item_id));
-
+    if ((pts.bp ?? 0) >= cost || !CONFIG.refillBp || !CONFIG.refillItemIds.length) {
+      return pts.bp ?? 0;
+    }
+    const owned = await bpGainItems();
+    const items = CONFIG.refillItemIds
+      .map((id) => owned.find((i) => i.item_id === id)).filter(Boolean);
     while ((pts.bp ?? 0) < cost && budget.left > 0) {
       const item = items.find((i) => i.num > 0);
       if (!item) { log('  no BP refill items of the allowed kind left'); break; }
-      log(`  refill: ${item.name} (+${item.recovered_amount ?? '?'} BP), ${item.num - 1} left`);
+      // "Recovers 1 BP" (Energy Seed): use exactly what this raid needs in one
+      // call. recovered_amount is BP after use, not the gain.
+      const per = Number(String(item.description ?? '').match(/recovers (\d+) BP/i)?.[1]) || null;
+      const num = per
+        ? Math.min(Math.ceil((cost - (pts.bp ?? 0)) / per), item.num, budget.left) : 1;
       try {
-        await useItem(item.a_item_id);
+        await useItem(item.a_item_id, num);
       } catch (err) {
         log(`  refill failed: ${String(err).slice(0, 100)}`, 'err');
         break;
       }
-      item.num -= 1;
-      budget.left -= 1;
-      await nap(CONFIG.stepDelayMs);
+      item.num -= num;
+      budget.left -= num;
+      await sleep(CONFIG.stepDelayMs);
+      const before = pts.bp ?? 0;
       pts = await questPoints();
+      log(`  refill: ${item.name} x${num}, BP ${before} -> ${pts.bp ?? '?'}, ${item.num} left`);
+      clearBpCache();
     }
     return pts.bp ?? 0;
   }
 
   // ------------------------------------------------------------- selection --
 
-  // Rows this account could actually join right now. raid.py had no way to read
-  // any of this -- it counted bp.png icons, which is the same question asked of
-  // pixels: a row with a BP icon was a row it could pay for.
+  const canPayBp = (e, myBp) => CONFIG.refillBp || myBp == null || e.battle_bp == null
+    || e.battle_bp <= myBp;
+
   const joinableEntries = (entries, myRank, myBp) => entries.filter((e) => {
     if (e.is_joined || e.is_own_raid) return false;
-    const rank = e.require_rank;
-    if (myRank != null && rank != null && rank > myRank) return false;
-    const bp = e.battle_bp;
-    if (!CONFIG.refillBp && myBp != null && bp != null && bp > myBp) return false;
+    if (myRank != null && e.require_rank != null && e.require_rank > myRank) return false;
+    if (!canPayBp(e, myBp)) return false;
     if (!e.time_left) return false;
     if (typeof e.enemy_hp === 'number' && e.enemy_hp <= 0) return false;
     return true;
@@ -305,15 +340,8 @@
 
   const hpFraction = (e) => ((e.enemy_hp && e.enemy_max) ? (e.enemy_hp / e.enemy_max) : 1);
 
-  /**
-   * raid.py: click_specific_occurrence(bp.png, index_to_click=count).
-   *
-   * The index WAS the policy: with `count` raids already running, take the
-   * (count+1)th row that shows a BP icon, in the order the server listed them.
-   * Arbitrary, but it is what has been running, so it stays the default. Clamped,
-   * because the list is shorter than the index far more often than a pixel bot
-   * could notice.
-   */
+  // raid.py: click_specific_occurrence(bp.png, index_to_click=count). Clamped:
+  // the list is often shorter than the index.
   const pickTarget = (list, inFlight) => {
     if (!list.length) return null;
     if (CONFIG.pick === 'weakest') {
@@ -322,65 +350,110 @@
     return list[Math.min(inFlight, list.length - 1)];
   };
 
-  /**
-   * joinBattle's five arguments, assembled the way the client does.
-   *
-   * The entry carries what this account last brought to this quest, which is the
-   * closest thing there is to "what the player would have picked":
-   *   episodes[0].previous_a_party_id
-   *   episodes[0].previous_support_summon_element_type
-   * The summon is NOT chosen on merit -- raid.py took the second row of the
-   * support list and so does this (CONFIG.summonIndex).
-   */
+  // API mode only. episodes[0] carries what this account last brought.
   const joinParams = (entry, supporterList, partyIds) => {
     const episode = (entry.episodes || [{}])[0];
-    const element = episode?.previous_support_summon_element_type
-      ?? entry.recommended_element_type;
     let partyId = episode?.previous_a_party_id;
     if (partyId == null) partyId = (partyIds || []).find((p) => p) ?? null;
-
-    const chosen = supporterList[CONFIG.summonIndex] || supporterList[0] || null;
-    const summonId = chosen?.summon_info?.a_summon_id ?? null;
-
+    const chosen = supporterList[CONFIG.supporterIndex] || supporterList[0] || null;
     return {
       battleId: entry.a_battle_id,
-      summonId,
+      summonId: chosen?.summon_info?.a_summon_id ?? null,
       partyId,
       questType: entry.quest_type || 'raid',
-      elementType: element
+      elementType: episode?.previous_support_summon_element_type ?? entry.recommended_element_type
     };
   };
 
   // ----------------------------------------------------------- cocos scene --
 
   const runningScene = () => (typeof cc !== 'undefined' ? cc.director.getRunningScene() : null);
+
+  // q_003_1 (btn_back_top + btn_retry) still answers getBattleId() and keeps
+  // #!battle/:id: not a battle.
+  const onResultScreen = () =>
+    !!(findVisibleWidget('btn_retry') || findVisibleWidget('btn_back_top'));
   const currentBattleId = () => {
     const s = runningScene();
-    return s && typeof s.getBattleId === 'function' ? s.getBattleId() : null;
+    const id = s && typeof s.getBattleId === 'function' ? s.getBattleId() : null;
+    return id != null && onResultScreen() ? null : id;
   };
+  const sameBattle = (a, b) => a != null && b != null && String(a) === String(b);
+
+  // The getStart the hoster and the ability script's hold read time_left from.
+  // null when the scene isn't this battle or the answer has no timer.
+  const raidSecondsLeft = async (battleId) => {
+    const scene = runningScene();
+    if (!sameBattle(scene?.getBattleId?.(), battleId) || typeof scene.getQuestType !== 'function') {
+      return null;
+    }
+    const fresh = unwrap(await timed(new kh.Api.InABattles().getStart(scene.getQuestType()), 'getStart'));
+    const secs = Number(fresh?.raid_info?.time_left?.seconds ?? fresh?.time_left?.seconds);
+    return Number.isFinite(secs) ? secs : null;
+  };
+
   const abilityState = () => window.__kamihimeAbilityPriority || null;
   const abilityInstalled = () => !!window.__kamihimeAbilityPriorityInstalled;
 
-  // Statuses that mean the ability script is still working on the battle it has
-  // claimed. It points lastBattleId at a NEW battle the moment it engages but
-  // only overwrites `result` when that fight returns, so without this gate the
-  // previous raid's `won` reads as this one's and the battle is walked out of the
-  // second it starts.
-  const ABILITY_BUSY = ['running', 'dry-run', 'resuming', 'waiting-for-battle'];
+  // state.config is the ability script's live CONFIG, read at every sleep; a
+  // getter there redraws the delay each time. Restored on stop.
+  const ABILITY_DELAY_KEYS = ['abilityDelayMs', 'afterAttackDelayMs'];
+  let abilityDelaySaved = null;
+  const slowAbility = () => {
+    const cfg = abilityState()?.config;
+    if (!cfg || abilityDelaySaved?.cfg === cfg) return;
+    const values = {};
+    for (const key of ABILITY_DELAY_KEYS) {
+      values[key] = cfg[key];
+      Object.defineProperty(cfg, key, {
+        configurable: true, enumerable: true,
+        get: () => CONFIG.abilityDelayMinMs
+          + Math.random() * (CONFIG.abilityDelayMaxMs - CONFIG.abilityDelayMinMs)
+      });
+    }
+    abilityDelaySaved = { cfg, values };
+    log(`ability delay: random ${CONFIG.abilityDelayMinMs / 1000}-${CONFIG.abilityDelayMaxMs / 1000}s`);
+  };
+  const restoreAbility = () => {
+    if (!abilityDelaySaved) return;
+    const { cfg, values } = abilityDelaySaved;
+    for (const key of ABILITY_DELAY_KEYS) {
+      Object.defineProperty(cfg, key, {
+        configurable: true, enumerable: true, writable: true, value: values[key]
+      });
+    }
+    abilityDelaySaved = null;
+    log('ability delay restored');
+  };
+
+  // lastBattleId moves at engage but `result` only when the fight returns:
+  // without this gate the previous raid's `won` reads as this one's.
+  // 'holding': wiped raid party waiting out the raid. 'paused' / 'stopped'
+  // (ability_script): waiting on the player.
+  const ABILITY_BUSY = ['running', 'dry-run', 'resuming', 'waiting-for-battle', 'holding',
+    'paused', 'stopped'];
   const abilityBusy = (st) => !st.status || ABILITY_BUSY.includes(st.status);
+
+  // ability_script's Off mode or a paused/stopped run: a person has it.
+  const abilityManual = (st, battleId) => {
+    if (!st) return null;
+    if (st.mode === 'off') return 'Off';
+    if (!sameBattle(st.lastBattleId, battleId)) return null;
+    if (st.status === 'paused') return 'paused on a script line';
+    if (st.status === 'stopped') return 'stopped';
+    return null;
+  };
 
   const abilityResultFor = (battleId) => {
     const st = abilityState();
-    if (!st || st.lastBattleId !== battleId || abilityBusy(st)) return null;
+    if (!st || !sameBattle(st.lastBattleId, battleId) || abilityBusy(st)) return null;
     return st.result || null;
   };
 
-  // Terminal outcome per the ability script, or null while it is still fighting.
-  // `status` alone is not enough: it settles to 'complete' for a wipe exactly as
-  // for a clear.
+  // `status` settles to 'complete' for a win and a wipe alike.
   const battleOutcome = (battleId) => {
     const st = abilityState();
-    if (!st || st.lastBattleId !== battleId) return null;
+    if (!st || !sameBattle(st.lastBattleId, battleId)) return null;
     if (st.status === 'error') return 'error';
     if (abilityBusy(st)) return null;
     if (st.status === 'stalled') return 'stalled';
@@ -392,7 +465,6 @@
     return st.status === 'complete' ? 'complete' : null;
   };
 
-  // raid.py: image_exists_in_region(in_battle.png).
   function syncBattleFlag() {
     const id = currentBattleId();
     state.battleId = id;
@@ -404,33 +476,62 @@
     return state.inBattle;
   }
 
-  // quest/q_006 is the raid-request list -- raid.py's raid_list.png screen.
-  // (quest/q_011 is the hosting list, which this script never visits.)
-  const RAID_LIST = 'quest/q_006';
-  const onRaidList = () => location.hash.includes('q_006');
-  const navigateToRaidList = () => kh.createInstance('router').navigate(RAID_LIST);
+  // q_009 (and q_002) share this delegate method.
+  const onSetupScreen = () =>
+    typeof runningScene()?._delegate?._touchSupportSummonPanel === 'function';
 
-  // What the client does after a join: fill the battle params and navigate.
-  // is_own_raid is false here -- this is somebody else's raid, which is the whole
-  // difference between this script and the hoster.
-  const navigateToBattle = (entry, joinRes, battleId) => {
-    const params = {
-      a_battle_id: battleId,
-      option_id: joinRes?.option_id ?? null,
-      a_quest_id: entry.a_quest_id ?? joinRes?.a_quest_id ?? null,
-      quest_id: entry.quest_id ?? null,
-      quest_type: entry.quest_type || 'raid',
-      is_own_raid: false
+  // q_006 regular tab = raid_request; tab_1 event, tab_2 rescue id. q_011 is the
+  // host list, never visited here.
+  const RAID_LIST = 'quest/q_006';
+  const onRaidList = () =>
+    typeof runningScene()?._delegate?._touchRaidPanel === 'function';
+
+  // Any press, delegate call or navigation (the client's own too, via the
+  // router hook). pressWidget waits for settleMs past it.
+  let lastActionAt = 0;
+  const noteAction = () => { lastActionAt = Date.now(); };
+  const settled = () => Date.now() - lastActionAt >= CONFIG.settleMs;
+  const settle = () => waitFor(settled, CONFIG.settleMs + 1000);
+
+  // On the prototype: the router instance may be rebuilt.
+  function watchRouter() {
+    const router = kh.createInstance('router');
+    const proto = router && Object.getPrototypeOf(router);
+    if (!proto || typeof proto.navigate !== 'function' || proto.__khRaidRouteWatch) return;
+    proto.__khRaidRouteWatch = true;
+    const navigate = proto.navigate;
+    proto.navigate = function (...args) {
+      noteAction();
+      return navigate.apply(this, args);
     };
-    kh.createInstance('router').navigate(
-      'battle', params, Object.assign({ ignoreImplicitRoute: false }, params));
+  }
+
+  const navigateToRaidList = async () => {
+    await settle();
+    kh.createInstance('router').navigate(RAID_LIST);
+    noteAction();
+  };
+
+  // As q_009's _startRaid after a good join.
+  const navigateToBattle = (entry, battleId) => {
+    const params = {
+      quest_type: entry.quest_type || 'raid',
+      a_battle_id: battleId,
+      a_player_id: account.playerId,
+      a_quest_id: entry.a_quest_id,
+      is_own_raid: false,
+      is_restart_quest: false,
+      option_id: entry.event_info?.id ?? null,
+      is_highraid: !!entry.is_highraid
+    };
+    kh.createInstance('router').navigate('battle', params);
     return params;
   };
 
   // --------------------------------------------------------- cocos widgets --
 
-  // A scene carries every popup it can ever show, built and hidden, so only a
-  // widget whose whole ancestor chain is visible is really on screen.
+  // Scenes keep every popup built and hidden: visible only if the whole
+  // ancestor chain is.
   const visibleChain = (node) => {
     for (let n = node; n; n = n.getParent?.()) {
       if (n.isVisible && !n.isVisible()) return false;
@@ -449,31 +550,62 @@
     return hit;
   };
 
-  // extractCurrentTouchEvent is the game's own helper; the buttons that matter
-  // use the selector+listener pair and leave _touchEventCallback null, so all
-  // three routes are needed.
+  // Gated: false while the screen hasn't settled or this button was pressed
+  // within repressMs, so callers retry rather than press twice.
+  const pressedAt = new WeakMap();
+  const recentlyPressed = (node) => Date.now() - (pressedAt.get(node) || 0) < CONFIG.repressMs;
   const pressWidget = (target, root) => {
     const w = typeof target === 'string' ? findVisibleWidget(target, root) : target;
-    if (!w) return false;
-    try { w.extractCurrentTouchEvent().emulateTouchEnded(); return true; } catch (_) { /* next */ }
+    if (!w || !settled() || recentlyPressed(w)) return false;
+    if (!rawPress(w)) return false;
+    pressedAt.set(w, Date.now());
+    noteAction();
+    return true;
+  };
+
+  // extractCurrentTouchEvent is the game's helper. These buttons use
+  // selector+listener with a null _touchEventCallback.
+  const rawPress = (w) => {
+    try { w.extractCurrentTouchEvent().emulateTouchEnded(); return true; } catch (_) { /* fall through */ }
     try {
       if (typeof w._touchEventCallback === 'function') {
         w._touchEventCallback(w, ccui.Widget.TOUCH_ENDED);
         return true;
       }
-    } catch (_) { /* next */ }
+    } catch (_) { /* fall through */ }
     try {
       if (typeof w._touchEventSelector === 'function') {
         w._touchEventSelector.call(w._touchEventListener, w, ccui.Widget.TOUCH_ENDED);
         return true;
       }
-    } catch (_) { /* next */ }
+    } catch (_) { /* fall through */ }
     return false;
   };
 
-  // BaseScene builds its popups into a dedicated popupLayer, so scanning that
-  // node instead of the whole scene is what keeps the name-agnostic fallback
-  // below safe: nothing outside a popup can be pressed by accident.
+  // Each row's getUserData() is the supporter record the delegate wants.
+  const supporterPanels = () => {
+    const controller = runningScene()?._delegate?._getSupporterListController?.();
+    const inner = controller?._scrollContentNode?.getInnerContainer?.();
+    const panels = (inner?.getChildren?.() || []).filter((n) => {
+      try { return !!n.getUserData?.()?.summon_info; } catch (_) { return false; }
+    });
+    return { controller, panels };
+  };
+
+  // ---------------------------------------------------------- cocos popups --
+
+  const CONFIRM_POPUPS = [
+    { name: 'q_raid_start_check_multiple', buttons: ['btn_challenge', 'btn_red'] },
+    { name: 'com_raid_start_check', buttons: ['btn_challenge', 'btn_red'] },
+    { name: 'ra_need_item', buttons: ['btn_challenge', 'btn_red'] },
+    { name: 'q_multi_start', buttons: ['btn_blue', 'btn_ok'] }
+  ];
+  const CONFIRM_BUTTONS = ['btn_challenge', 'btn_red', 'btn_blue', 'btn_ok'];
+
+  let lastConfirmPopup = null;
+
+  // BaseScene builds popups into popupLayer; scanning only it keeps the
+  // fallback from pressing anything outside a popup.
   const popupLayerNode = () => {
     const scene = runningScene();
     if (!scene) return null;
@@ -492,6 +624,15 @@
   const visiblePopupNodes = () =>
     (popupLayerNode()?.getChildren?.() || []).filter((n) => visibleChain(n));
 
+  // popupLayer also holds the battle menu (btn_withdrawal / btn_restart retire
+  // the quest); btn_retry on q_003_1 re-runs one. Allow list, then this.
+  const GENERIC_CONFIRM_ORDER = [
+    'btn_blue', 'btn_ok', 'btn_challenge', 'btn_red',
+    'btn_yes', 'btn_decide', 'btn_execute'
+  ];
+  const NEVER_PRESS =
+    /cancel|black|close|back|return|no$|dismiss|delete|retire|withdrawal|restart|quit|exit|skip|retry/i;
+
   const popupButtons = (root) => {
     const out = [];
     const walk = (node) => {
@@ -506,41 +647,14 @@
     return out;
   };
 
-  // ------------------------------------------------- start-side confirms --
-
-  // The confirmations a join can raise. Each lives in the scene permanently and
-  // hidden, which is why lookups go through findVisibleWidget; which one appears
-  // depends on the raid, so pressing is best-effort. Buttons are listed per popup
-  // because they differ.
-  const CONFIRM_POPUPS = [
-    { name: 'com_raid_start_check', buttons: ['btn_challenge', 'btn_red'] },
-    { name: 'q_raid_start_check_multiple', buttons: ['btn_challenge', 'btn_red'] },
-    { name: 'ra_need_item', buttons: ['btn_challenge', 'btn_red'] },
-    { name: 'q_multi_start', buttons: ['btn_blue', 'btn_ok'] },
-    { name: 'party_change', buttons: ['btn_blue'] }
-  ];
-
-  // Tried after a popup's own list. Confirm-side only: btn_cancel and btn_black
-  // are absent, so a miss does nothing rather than backing out.
-  const CONFIRM_BUTTONS = ['btn_challenge', 'btn_red', 'btn_blue', 'btn_ok'];
-
-  // ONLY these are ever pressed by the name-agnostic fallback: popupLayer also
-  // carries the in-battle menu, whose btn_withdrawal would retire the quest, so
-  // the allow list matters as much as NEVER_PRESS below it.
-  const GENERIC_CONFIRM_ORDER = [
-    'btn_blue', 'btn_ok', 'btn_challenge', 'btn_red',
-    'btn_yes', 'btn_decide', 'btn_execute'
-  ];
-
-  // Which confirmation the last join went through, or null if it needed none.
-  let lastConfirmPopup = null;
-
-  /**
-   * Press whichever start-side confirmation is on screen, or return null. One
-   * popup at a time, so the caller loops: a high-tier raid chains the start check
-   * into the attribute-resistance caution.
-   */
+  // One confirm per call. The attribute-resistance caution
+  // (QuestRecommendElementCautionPopup) mounts as `default`; element_belt is
+  // unique to it and its btn_ok is a sibling.
   const pressStartConfirm = () => {
+    const belt = findVisibleWidget('element_belt');
+    const caution = belt?.getParent?.();
+    if (caution && pressWidget('btn_ok', caution)) return 'element-resistance-caution/btn_ok';
+
     for (const entry of CONFIRM_POPUPS) {
       const popup = findVisibleWidget(entry.name);
       if (!popup) continue;
@@ -552,8 +666,6 @@
     }
 
     for (const popup of visiblePopupNodes()) {
-      // Allow list first, deny list second. A button in neither is left alone --
-      // an unrecognised popup is skipped rather than guessed at.
       const buttons = popupButtons(popup).filter((b) =>
         GENERIC_CONFIRM_ORDER.includes(b.name) && !NEVER_PRESS.test(b.name));
       if (!buttons.length) continue;
@@ -567,22 +679,71 @@
     return null;
   };
 
-  // Buttons that advance a FINISHED battle: the result OK, the reward screens and
-  // the quest-result screen behind them. Allow list first, deny list second --
-  // the in-battle menu lives under popupLayer too and its btn_withdrawal would
-  // retire the quest, while btn_retry would re-run it.
+  const nodeTexts = (root) => {
+    const out = [];
+    const walk = (node) => {
+      if (!node || !visibleChain(node)) return;
+      if (typeof node.getString === 'function') {
+        const s = String(node.getString() || '').trim();
+        if (s) out.push(s);
+      }
+      (node.getChildren?.() || []).forEach(walk);
+    };
+    walk(root);
+    return out;
+  };
+
+  // Each distinct popup logged once, to name unknown ones.
+  const notePopups = (seen) => {
+    for (const popup of visiblePopupNodes()) {
+      const buttons = popupButtons(popup).map((b) => b.name).join(', ');
+      const key = `${popup._name || '(unnamed)'}|${buttons}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      log(`  popup: ${popup._name || '(unnamed)'} [${buttons}] "${nodeTexts(popup).join(' ').slice(0, 80)}"`);
+    }
+  };
+
+  // Lone blue_btn in a popup_base (raid MVP, "Item used", the refusal
+  // cautions): safe to press. Two buttons are left alone.
+  function pressAckPopup() {
+    for (const popup of visiblePopupNodes()) {
+      const base = findVisibleWidget('popup_base', popup);
+      const row = base && findVisibleWidget('btn_node', base);
+      if (!row) continue;
+      const buttons = (row.getChildren?.() || []).filter((n) => visibleChain(n));
+      if (buttons.length !== 1 || buttons[0]._name !== 'blue_btn') continue;
+      const title = String(findVisibleWidget('title_label', base)?.getString?.() ?? '').trim();
+      if (pressWidget(buttons[0])) return `${title || 'popup'}/blue_btn`;
+    }
+    return null;
+  }
+
+  // Closing a popup on purpose (refusals on q_006, the BP refill popup).
+  const DISMISS_BUTTONS = ['btn_close', 'btn_cancel', 'btn_black', 'black_btn', 'btn_no'];
+  const dismissPopup = (popup) => {
+    for (const name of DISMISS_BUTTONS) {
+      const w = findVisibleWidget(name, popup);
+      if (w && pressWidget(w)) return name;
+    }
+    return null;
+  };
+
+  // Advance a finished battle. btn_red is absent on purpose: pressing any btn_*
+  // once hit btn_attack, spammed btn_stamp and held btn_retry.
   const ADVANCE_ORDER =
     ['btn_next', 'btn_ok', 'btn_decide', 'btn_yes', 'btn_blue', 'btn_result'];
-  const NEVER_PRESS =
-    /cancel|black|close|back|return|no$|dismiss|delete|retire|withdrawal|restart|quit|exit|skip|retry/i;
 
   const advanceButtons = (root, accept) => popupButtons(root)
     .filter((b) => b.enabled && ADVANCE_ORDER.includes(b.name) && !NEVER_PRESS.test(b.name)
       && (!accept || accept(b.name)))
     .sort((x, y) => ADVANCE_ORDER.indexOf(x.name) - ADVANCE_ORDER.indexOf(y.name));
 
-  // Popups first (they sit above everything), then the scene: the battle-result
-  // "tap to continue" widget is part of the battle UI, not a popup.
+  // A button on screen pressed within repressMs: its navigation may be slow.
+  const screenButtonPending = () => visiblePopupNodes().concat([runningScene()])
+    .some((root) => popupButtons(root).some((b) => recentlyPressed(b.node)));
+
+  // Popups first, then the scene (the result "tap to continue" isn't a popup).
   const pressAdvance = (accept) => {
     for (const root of visiblePopupNodes().concat([runningScene()])) {
       for (const button of advanceButtons(root, accept)) {
@@ -592,9 +753,8 @@
     return null;
   };
 
-  // For a screen that advances on a tap anywhere rather than a named button. The
-  // PC client registers mouse handlers only, so a synthetic mousedown/up/click is
-  // what a real tap looks like to it.
+  // Last resort for screens that advance on a tap anywhere. The PC client
+  // registers mouse handlers only.
   const clickCanvas = () => {
     const canvas = document.querySelector('canvas');
     if (!canvas) return false;
@@ -609,90 +769,80 @@
     return true;
   };
 
-  // ------------------------------------------------------- screen widgets --
+  // Run khRaid.dumpPopups() while an unknown popup is up.
+  const dumpPopups = () => ({
+    popupLayer: popupLayerNode()?._name ?? null,
+    visible: visiblePopupNodes().map((p) => ({
+      name: p._name ?? null,
+      buttons: popupButtons(p).map((b) => `${b.name}${b.enabled ? '' : ' (disabled)'}`),
+      text: nodeTexts(p).join(' ').slice(0, 120)
+    }))
+  });
 
-  // The support-eidolon list, raid.py's eido_pick.png screen. Both the host and
-  // the join setup expose it through the same delegate method, so the check keys
-  // off that rather than a scene name.
-  const onSetupScreen = () =>
-    typeof runningScene()?._delegate?._touchSupportSummonPanel === 'function';
+  // ------------------------------------------------------- raid list rows --
 
-  // The rows of that list. Each is a plain Layer whose getUserData() is the raw
-  // supporter record the delegate wants -- raid.py's eido_choose.png occurrences.
-  const supporterPanels = () => {
-    const controller = runningScene()?._delegate?._getSupporterListController?.();
-    const inner = controller?._scrollContentNode?.getInnerContainer?.();
-    const panels = (inner?.getChildren?.() || []).filter((n) => {
-      try { return !!n.getUserData?.()?.summon_info; } catch (_) { return false; }
-    });
-    return { controller, panels };
-  };
+  // q_006 > window_gray > q_006_regular_node > listview_node > <subPageRes>-<i>
+  // panels, reused and hidden when the list shrinks. Each panel's quest_base
+  // carries the touch listener ({ target, record, onTouch }); record is the
+  // raid_request row.
+  const regularListNode = () => findVisibleWidget('q_006_regular_node');
 
-  /**
-   * The rows of the raid-request list, in the order the screen draws them --
-   * raid.py's bp.png occurrences.
-   *
-   * The scene name and the controller field for q_006 are not documented
-   * anywhere in this repo, so the rows are found by what they CARRY rather than
-   * by what they are called: a row panel's user data is the raid-request record,
-   * and that record is the only thing in the scene graph holding an a_battle_id.
-   * Recursion stops at a match, so a row's children cannot be mistaken for more
-   * rows.
-   */
-  const raidRowPanels = (root) => {
+  const raidRows = () => {
+    const list = regularListNode() && findVisibleWidget('listview_node', regularListNode());
     const out = [];
     const walk = (node, depth) => {
-      if (!node || depth > 14) return;
-      let data = null;
-      try { data = node.getUserData?.(); } catch (_) { data = null; }
-      const id = data && (data.a_battle_id ?? data.battle_id);
-      if (id) { out.push({ node, data, battleId: id }); return; }
+      if (!node || depth > 6 || !visibleChain(node)) return;
+      const record = node._name === 'quest_base' ? node._touchEventListener?.record : null;
+      if (record?.a_battle_id != null) {
+        out.push({ node, record, battleId: record.a_battle_id });
+        return;
+      }
       (node.getChildren?.() || []).forEach((c) => walk(c, depth + 1));
     };
-    walk(root || runningScene(), 0);
+    walk(list, 0);
     return out;
   };
 
-  const onRaidListScene = () => onRaidList() || raidRowPanels().length > 0;
-
-  // Press one raid row the way a touch would. Rows are Layers with a touch
-  // listener; if that fails, a row that carries its own button is pressed there.
-  const pressRaidRow = (row) => {
-    if (pressWidget(row.node)) return 'panel';
-    const inner = popupButtons(row.node).filter((b) =>
-      b.enabled && !NEVER_PRESS.test(b.name));
-    for (const button of inner) {
-      if (pressWidget(button.node)) return `panel/${button.name}`;
-    }
-    // Some lists route the touch through the delegate rather than the row.
-    const delegate = runningScene()?._delegate;
-    for (const name of ['_touchRaidRequestPanel', '_touchBattlePanel',
-      '_touchQuestPanel', 'onTouchQuestPanel']) {
-      if (typeof delegate?.[name] === 'function') {
-        try { delegate[name](row.node, row.data); return `delegate.${name}`; } catch (_) { /* next */ }
-      }
-    }
-    return null;
-  };
-
-  // Debug aid: the rows this script can see, for checking the discovery above
-  // against what is actually on screen. khRaid.listRows() in the console.
-  const listRows = () => raidRowPanels().map((r, i) => ({
+  const listRows = () => raidRows().map((r, i) => ({
     index: i,
     battleId: r.battleId,
-    name: r.data?.enemy_name ?? null,
-    bp: r.data?.battle_bp ?? null,
-    joined: r.data?.is_joined ?? null,
-    own: r.data?.is_own_raid ?? null
+    name: `Lv${r.record.enemy_level ?? '?'} ${r.record.enemy_name ?? '?'}`,
+    bp: r.record.battle_bp ?? null,
+    joined: !!r.record.is_joined,
+    speedRescue: !!r.record.can_speed_rescue
   }));
 
-  // Debug aid: what the current screen exposes, so a wrong assumption above can
-  // be corrected without guessing. khRaid.inspectScene() in the console.
+  // The initial tab comes from a_storage_field; pressing tab_0 stores it back.
+  async function showRegularTab() {
+    if (regularListNode()) return 'already-shown';
+    const tabUi = findVisibleWidget('tab_ui');
+    const tab = tabUi && findVisibleWidget('tab_0', tabUi);
+    if (!tab) return 'no-tab_0';
+    await settle();
+    if (!pressWidget(tab)) return 'tab_0 not pressed';
+    await waitFor(() => !!regularListNode(), 4000);
+    await sleep(CONFIG.stepDelayMs);
+    return regularListNode() ? 'pressed tab_0' : 'tab_0 pressed, list not shown';
+  }
+
+  async function openRaidList() {
+    if (!onRaidList()) {
+      setPhase('opening the raid list', true);
+      await navigateToRaidList();
+      if (!await waitFor(onRaidList, CONFIG.setupWaitMs)) return false;
+      await sleep(CONFIG.screenDwellMs);
+    }
+    const how = await showRegularTab();
+    if (how !== 'already-shown') log(`  regular tab: ${how}`);
+    return !!regularListNode();
+  }
+
+  // Debug: what the screen exposes, hidden templates marked.
   const inspectScene = () => {
     const scene = runningScene();
     const names = [];
     const walk = (node, depth) => {
-      if (!node || depth > 6) return;
+      if (!node || depth > 7) return;
       if (node._name) {
         names.push(`${'  '.repeat(depth)}${node._name}${visibleChain(node) ? '' : '  (hidden)'}`);
       }
@@ -700,112 +850,94 @@
     };
     walk(scene, 0);
     return {
-      hash: location.hash,
       sceneName: kh.createInstance('router').getCurrentSceneName?.(),
       fragment: kh.createInstance('router').getCurrentFragment?.(),
+      hash: location.hash,
       delegateKeys: scene?._delegate ? Object.keys(scene._delegate) : null,
-      rows: listRows(),
+      rows: onRaidList() ? listRows() : null,
       supporterRows: supporterPanels().panels.length,
-      onSetupScreen: onSetupScreen(),
       widgets: names
     };
   };
 
-  // Debug aid: what is on screen right now, for pinning an unknown popup.
-  const dumpPopups = () => ({
-    popupLayer: popupLayerNode()?._name ?? null,
-    visible: visiblePopupNodes().map((p) => ({
-      name: p._name ?? null,
-      buttons: popupButtons(p).map((b) => `${b.name}${b.enabled ? '' : ' (disabled)'}`)
-    }))
-  });
-
   // ------------------------------------------------------------ raid flows --
 
-  /**
-   * Join a raid the way a player does, one screen at a time. This is raid.py's
-   * exact path with the mouse taken out:
-   *
-   *   raid list (q_006)      raid.py: click bp.png occurrence #count
-   *     -> support summons   raid.py: eido_pick.png -> eido_choose.png #1
-   *     -> Go to Quest       raid.py: go_to_quest.png
-   *     -> confirmations     raid.py: OK.png / cancel.png pile
-   *     -> battle
-   *
-   * Nothing here computes a party or a summon element: landing on the setup
-   * screen makes the game restore what it remembers for this raid, which is the
-   * whole point of walking the screens instead of posting the join.
-   *
-   * `entry` is the API row picked for this tick, or null when the list could not
-   * be read -- in which case the row index alone decides, exactly as raid.py did.
-   */
-  async function joinViaScreens(entry, rowIndex) {
-    // ------------------------------------------------ 1. the raid list --
-    if (!onRaidListScene()) {
-      setPhase('opening the raid list', true);
-      navigateToRaidList();
-      await nap(CONFIG.screenDwellMs);
-    }
+  // The client's join, end to end:
+  //   q_006 quest_base TOUCH_ENDED -> _touchRaidPanel(target, record)
+  //     joined row        -> navigate('battle') (re-entry)
+  //     rank / max joins / unconfirmed results / BP short -> a popup, stays
+  //     else              -> _navigate006To009 (q_009, target 'raid')
+  //   q_009 supporter row -> _touchSupportSummonPanel -> party_change
+  //   party_change/btn_blue -> element caution? -> _startRaid -> joinBattle
+  //     -> navigate('battle') or a caution whose blue_btn goes back to q_006
+  // _touchRaidPanel is called directly: rows with can_speed_rescue use a
+  // held-time listener whose long press POSTs a speed rescue instead.
+  async function joinViaScreens(target, rowIndex) {
+    if (!await openRaidList()) return 'no-raid-list';
 
     let rows = [];
-    for (let i = 0; i < 20; i += 1) {
-      rows = raidRowPanels();
-      if (rows.length) break;
-      await sleep(500);
+    let row = null;
+    for (let pass = 0; pass < 2 && !row; pass += 1) {
+      for (let i = 0; i < 20 && !state.abort; i += 1) {
+        rows = raidRows();
+        if (rows.length) break;
+        await sleep(500);
+      }
+      row = target ? rows.find((r) => sameBattle(r.battleId, target.a_battle_id)) : null;
+      if (!row && !target && rows.length) {
+        row = rows.filter((r) => !r.record.is_joined)[Math.max(rowIndex, 0)]
+          || rows.filter((r) => !r.record.is_joined).pop() || null;
+      }
+      // Drawn rows are the list at scene entry: redraw once.
+      if (!row && pass === 0 && !state.abort) {
+        await navigateToRaidList();
+        await waitFor(onRaidList, CONFIG.setupWaitMs);
+        await sleep(CONFIG.screenDwellMs);
+        await showRegularTab();
+      }
     }
-    if (!rows.length) {
-      log('  no raid rows on screen (khRaid.inspectScene() to see what is there)', 'err');
-      return 'no-rows';
-    }
+    if (state.abort) return 'aborted';
+    if (!row) return rows.length ? 'row-not-drawn' : 'no-rows';
+    if (row.record.is_joined) return 'already-joined';
 
-    // Prefer the row that matches the raid the list picked; fall back to the
-    // position, which is all raid.py ever had.
-    let row = entry ? rows.find((r) => r.battleId === entry.a_battle_id) : null;
-    if (!row) {
-      const idx = Math.min(Math.max(rowIndex, 0), rows.length - 1);
-      row = rows[idx];
-      if (entry) log(`  row for battle ${entry.a_battle_id} not drawn, using row #${idx}`);
-    }
-    if (row.data?.is_joined || row.data?.is_own_raid) {
-      log('  picked row is already joined, skipping this pass');
-      return 'already-joined';
-    }
-
-    resetLastJoin();
+    await settle();
+    const delegate = runningScene()._delegate;
     lastConfirmPopup = null;
-    const pressed = pressRaidRow(row);
-    if (!pressed) {
-      log(`  could not press row for battle ${row.battleId}`, 'err');
-      return 'row-not-pressed';
-    }
-    log(`  pressed raid row ${row.battleId} (${pressed})`);
+    resetLastJoin();
+    log(`  touching row: Lv${row.record.enemy_level ?? '?'} ${row.record.enemy_name ?? '?'}`
+      + ` (battle ${row.battleId}, ${row.record.battle_bp ?? '?'} BP)`);
+    delegate._touchRaidPanel(row.node, row.record);
+    noteAction();
     await sleep(CONFIG.walkStepDelayMs);
 
-    // ------------------------------- 2. confirmations, then the setup screen --
-    // A raid can raise its start check before the setup screen is built, so
-    // confirming and waiting are the same loop.
+    // Anything raised while still on q_006 is a refusal.
+    const seen = new Set();
     const setupBy = Date.now() + CONFIG.setupWaitMs;
     while (Date.now() < setupBy && !state.abort) {
       if (onSetupScreen()) break;
-      if (syncBattleFlag()) return 'in-battle';   // some raids skip the setup
-      const confirmed = pressStartConfirm();
-      if (confirmed) {
-        lastConfirmPopup = confirmed;
-        log(`  confirmed via ${confirmed}`);
-        await sleep(CONFIG.walkStepDelayMs);
-        continue;
+      if (syncBattleFlag()) return 'in-battle';
+      if (onRaidList() && visiblePopupNodes().length) {
+        notePopups(seen);
+        const popup = visiblePopupNodes()[0];
+        const text = nodeTexts(popup).join(' ').slice(0, 120);
+        await settle();
+        const closed = dismissPopup(popup) || pressAckPopup() || pressStartConfirm();
+        log(`  refused on the raid list: "${text}"${closed ? ` (closed via ${closed})` : ''}`, 'err');
+        return /unconfirm|confirm your reward/i.test(text) ? 'refused: unconfirmed results'
+          : `refused: ${text.slice(0, 60)}`;
       }
       await sleep(250);
     }
     if (state.abort) return 'aborted';
-    if (!onSetupScreen()) {
-      if (syncBattleFlag()) return 'in-battle';
-      log('  never reached the support-summon screen', 'err');
-      return 'no-setup-screen';
-    }
+    if (!onSetupScreen()) return syncBattleFlag() ? 'in-battle' : 'no-setup-screen';
+    return await joinFromSetupScreen();
+  }
 
-    // --------------------------------------------- 3. the support summon --
-    const delegate = runningScene()._delegate;
+  // q_009 for a join is q_009 for a host with target 'raid' (_startRaid).
+  async function joinFromSetupScreen() {
+    const delegate = runningScene()?._delegate;
+    if (typeof delegate?._touchSupportSummonPanel !== 'function') return 'not-on-setup';
+
     let panels = [];
     let controller = null;
     for (let i = 0; i < 20; i += 1) {
@@ -813,117 +945,97 @@
       if (panels.length) break;
       await sleep(500);
     }
-    if (!panels.length) {
-      log('  support summon list never filled', 'err');
-      return 'no-supporters';
-    }
+    if (!panels.length) return 'no-supporters';
     await sleep(CONFIG.stepDelayMs);
 
-    // raid.py: eido_choose.png occurrence 1, the second row.
-    const panel = panels[CONFIG.summonIndex] || panels[0];
-    try {
-      delegate.supportSummonTabElementType = controller.getSeletedTabIndex();
-    } catch (_) { /* tab already right */ }
+    const panel = panels[CONFIG.supporterIndex] || panels[0];
+    await settle();
+    try { delegate.supportSummonTabElementType = controller.getSeletedTabIndex(); } catch (_) { /* keep */ }
     delegate._touchSupportSummonPanel(panel, panel.getUserData());
-    log(`  picked support summon #${panels.indexOf(panel)} of ${panels.length}`);
+    noteAction();
+    log(`  support summon #${panels.indexOf(panel)} of ${panels.length}`);
     await sleep(CONFIG.walkStepDelayMs);
 
-    // ------------------------------------------------- 4. Go to Quest --
-    // The party popup is what carries it (btn_blue). It animates in, and a press
-    // into the animation is swallowed, so the wait is per-attempt.
+    watchJoins();
+    resetLastJoin();
     let pressedGo = false;
     for (let i = 0; i < 20 && !state.abort; i += 1) {
       await sleep(500);
       const popup = findVisibleWidget('party_change');
-      if (popup) {
-        await sleep(CONFIG.stepDelayMs);
-        if (pressWidget('btn_blue', popup)) { pressedGo = true; break; }
-      }
-      // Not every raid routes through the popup; a plain Go to Quest button on
-      // the scene is the other shape raid.py clicked (go_to_quest.png).
-      for (const name of ['btn_to_quest', 'btn_blue', 'btn_challenge']) {
-        if (pressWidget(name)) { pressedGo = true; break; }
-      }
-      if (pressedGo) break;
+      if (!popup) continue;
+      // It animates in; a press during the animation is swallowed.
+      await sleep(CONFIG.stepDelayMs);
+      if (pressWidget('btn_blue', popup)) { pressedGo = true; break; }
     }
     if (state.abort) return 'aborted';
-    if (!pressedGo) {
-      log('  no Go to Quest button appeared', 'err');
-      return 'no-go-button';
-    }
+    if (!pressedGo) return 'no-party-popup';
     await sleep(CONFIG.walkStepDelayMs);
 
-    // ------------------------------- 5. the confirm chain, then the battle --
-    // From here the client either goes straight to the battle or raises one or
-    // more confirmations. Only the join RESPONSE or the battle scene proves the
-    // chain got through, so both are watched and every popup seen is named --
-    // that is the fastest way to pin one this table does not know.
+    // Battle, or confirms (element caution), or a refusal caution after the
+    // response. Done when the battle is up, or the response landed and nothing
+    // is on screen.
     const deadline = Date.now() + CONFIG.confirmWaitMs;
     const seen = new Set();
     while (Date.now() < deadline && !state.abort) {
-      if (syncBattleFlag()) return 'in-battle';
-      if (lastJoin.body && !visiblePopupNodes().length) break;
-
-      for (const popup of visiblePopupNodes()) {
-        const name = popup._name || '(unnamed)';
-        if (seen.has(name)) continue;
-        seen.add(name);
-        log(`  popup: ${name} [${popupButtons(popup).map((b) => b.name).join(', ')}]`);
+      await sleep(250);
+      if (syncBattleFlag()) break;
+      notePopups(seen);
+      // Join sent, no answer yet: a second press here would send it again.
+      if (lastJoin.battleId != null && !lastJoin.body) continue;
+      if (lastJoin.body?.cannot_progress_info) {
+        // Its blue_btn navigates back to q_006.
+        await settle();
+        const ack = pressAckPopup() || pressStartConfirm();
+        if (ack) log(`  ok: ${ack}`);
+        break;
       }
       const confirmed = pressStartConfirm();
       if (confirmed) {
         lastConfirmPopup = confirmed;
         log(`  confirmed via ${confirmed}`);
-        await sleep(CONFIG.walkStepDelayMs);
+        await sleep(CONFIG.stepDelayMs + CONFIG.walkStepDelayMs);
         continue;
       }
-      await sleep(250);
+      if (lastJoin.body && !visiblePopupNodes().length) break;
     }
     if (state.abort) return 'aborted';
-    if (syncBattleFlag()) return 'in-battle';
-
+    const refusal = lastJoin.body?.cannot_progress_info;
+    if (refusal) return `refused: ${refusal.type || JSON.stringify(refusal).slice(0, 80)}`;
+    if (syncBattleFlag()) return 'joined';
     if (!lastJoin.body) {
       return seen.size ? `stuck on popup: ${[...seen].join(', ')}` : 'no join response';
-    }
-    // The join landed but the scene has not caught up; the caller waits for it.
-    const refusal = lastJoin.body?.cannot_progress_info;
-    if (refusal) {
-      log(`  server refused the join: ${JSON.stringify(refusal).slice(0, 160)}`, 'err');
-      return 'refused';
     }
     return 'joined';
   }
 
-  /**
-   * raid.py: result.png -> return.png, and the resus/continue branch that bailed
-   * out of a battle it could not win.
-   *
-   * Press OK/next while the battle scene is up, a few more for the reward screens,
-   * then navigate to the raid list outright. A raid DEFEAT leaves the battle ALIVE
-   * (the ability script rebuilds the scene for the rescue flow and says so with
-   * post.reloaded); pressing next inside a live battle would act in it, so that
-   * case only navigates away -- which is what raid.py did when it clicked cancel
-   * and went back to the quest list.
-   */
+  // OK/next while the battle is up, the reward screens, then btn_back_top
+  // ("Return to raid quest") or q_006 outright. A battle still live server-side
+  // (raid defeat given up on) is only navigated away from: pressing would act
+  // in it.
   async function leaveBattleToRaidList(battleId) {
     setPhase(`leaving battle ${battleId}`, true);
+    const post = abilityResultFor(battleId)?.post;
+    const live = post?.live ?? post?.reloaded === true;
+    // The ability script walks out first; only a scene that outstays the grace
+    // is pressed for.
+    const graceBy = Date.now() + CONFIG.exitGraceMs;
+    while (!live && !state.abort && Date.now() < graceBy && syncBattleFlag()) await sleep(500);
+    if (!live && syncBattleFlag()) log(`  battle ${battleId} still up after ${CONFIG.exitGraceMs / 1000}s - pressing next/OK`);
     const deadline = Date.now() + CONFIG.leaveBattleMs;
-    const live = abilityResultFor(battleId)?.post?.reloaded === true;
     const used = new Map();
     let reported = false;
     let taps = 0;
-
-    while (!live && Date.now() < deadline && !state.abort && used.size <= ADVANCE_ORDER.length) {
+    while (!live && Date.now() < deadline && !state.abort
+      && used.size <= ADVANCE_ORDER.length) {
       if (!syncBattleFlag()) break;
       const hit = pressAdvance((name) => (used.get(name) || 0) < CONFIG.maxPressesPerButton);
       if (hit) {
         const name = hit.split('/').pop();
         used.set(name, (used.get(name) || 0) + 1);
         log(`  ok: ${hit}`);
+      } else if (!settled() || screenButtonPending()) {
+        // A press is still landing: no tap on top of it.
       } else {
-        // Nothing left to press. Name what IS on screen once -- that is how the
-        // allow list gets corrected -- then tap, for a screen that advances on a
-        // touch rather than a button.
         if (!reported) {
           reported = true;
           for (const popup of visiblePopupNodes().concat([runningScene()])) {
@@ -935,92 +1047,181 @@
         taps += 1;
         clickCanvas();
       }
-      await nap(CONFIG.stepDelayMs);
+      await sleep(CONFIG.stepDelayMs);
     }
 
-    const rewardUsed = new Map();
-    for (let i = 0; i < CONFIG.leaveBattlePresses && !live && !state.abort; i += 1) {
-      if (onRaidList()) break;
-      const hit = pressAdvance((name) => (rewardUsed.get(name) || 0) < CONFIG.maxPressesPerButton);
-      if (!hit) break;
-      const name = hit.split('/').pop();
-      rewardUsed.set(name, (rewardUsed.get(name) || 0) + 1);
-      log(`  ok: ${hit}`);
-      await nap(CONFIG.stepDelayMs);
-    }
-
+    const returned = live ? false : await leaveResultScreen();
     if (state.abort) return false;
-    setPhase('returning to raid list', true);
-    try { navigateToRaidList(); } catch (err) {
-      log(`  back to ${RAID_LIST} failed: ${String(err).slice(0, 120)}`, 'err');
+    if (!returned && !onRaidList()) {
+      setPhase('returning to raid list', true);
+      try { await navigateToRaidList(); } catch (err) {
+        log(`  back to ${RAID_LIST} failed: ${String(err).slice(0, 120)}`, 'err');
+      }
+      await waitFor(onRaidList, CONFIG.setupWaitMs);
     }
-    await nap(CONFIG.screenDwellMs);
+    await sleep(CONFIG.screenDwellMs);
     return !syncBattleFlag();
   }
 
-  /**
-   * raid.py's in_battle.png loop: wait for the fight to be entered, let the
-   * ability script run it, walk out when it is over.
-   *
-   * Coordination is unchanged -- the ability script polls every second and claims
-   * any battle scene it has not seen, so navigating is the whole handover.
-   */
+  // MVP popup (lone blue_btn), then btn_back_top. Stops at any screen that
+  // starts something: btn_blue on setup is "Go to Quest".
+  async function leaveResultScreen() {
+    const rewardUsed = new Map();
+    const deadline = Date.now() + CONFIG.resultScreenWaitMs;
+    let presses = 0;
+    while (!state.abort && presses < CONFIG.leaveBattlePresses && Date.now() < deadline) {
+      if (onRaidList() || onSetupScreen()) return onRaidList();
+      const ack = pressAckPopup();
+      if (ack) {
+        presses += 1;
+        log(`  ok: ${ack}`);
+        await sleep(CONFIG.stepDelayMs);
+        continue;
+      }
+      if (!syncBattleFlag() && pressWidget('btn_back_top')) {
+        presses += 1;
+        log('  ok: btn_back_top (return to raid quest)');
+        if (await waitFor(onRaidList, CONFIG.setupWaitMs)) return true;
+        continue;
+      }
+      const hit = pressAdvance((name) => (rewardUsed.get(name) || 0) < CONFIG.maxPressesPerButton);
+      if (hit) {
+        presses += 1;
+        const name = hit.split('/').pop();
+        rewardUsed.set(name, (rewardUsed.get(name) || 0) + 1);
+        log(`  ok: ${hit}`);
+      }
+      await sleep(CONFIG.stepDelayMs);
+    }
+    return onRaidList();
+  }
+
+  // The ability script engages any battle scene with an unseen __instanceId,
+  // so navigating hands the fight over. While it holds a raid we left, it is
+  // stuck in that hold for up to holdReloadMs and engages nothing else.
   async function waitForBattle(battleId) {
-    const started = Date.now();
-    const deadline = started + CONFIG.battleTimeoutMs;
+    const startedAt = Date.now();
+    let deadline = startedAt + CONFIG.battleTimeoutMs;
 
     setPhase(`entering battle ${battleId}`, true);
     while (Date.now() < deadline && !state.abort) {
-      if (syncBattleFlag() && state.battleId === battleId) break;
+      if (syncBattleFlag() && sameBattle(state.battleId, battleId)) break;
       await sleep(500);
     }
     if (state.abort) return 'aborted';
-    if (state.battleId !== battleId) return 'never-entered';
+    if (!sameBattle(state.battleId, battleId)) return 'never-entered';
 
     if (!abilityInstalled()) {
-      // Nothing will fight this. Leave the raid joined and move on, the way
-      // raid.py's bail-out branch left a raid running.
-      setPhase('no fighter; leaving raid open', true);
-      await sleep(CONFIG.unattendedGraceMs);
-      navigateToRaidList();
-      await nap(CONFIG.screenDwellMs);
-      syncBattleFlag();
+      setPhase('no fighter in this frame', true);
       return 'unattended';
     }
 
     setPhase(`fighting battle ${battleId}`, true);
-    const engageBy = Date.now() + CONFIG.engageWaitMs;
+    let engageBy = Date.now() + CONFIG.engageWaitMs;
     let engaged = false;
     let lastNote = 0;
-
+    let goneSince = null;
+    let holdLogged = false;
+    let busyElsewhereLogged = false;
+    let manualNoted = null;
+    let abortedSince = null;
+    let timerCheckAt = Date.now() + CONFIG.raidTimerCheckMs;
     while (Date.now() < deadline) {
       if (state.abort) return 'aborted';
+      slowAbility();
 
       const st = abilityState();
-      if (!engaged && st && st.lastBattleId === battleId) {
+      const manual = abilityManual(st, battleId);
+      if (manual) {
+        deadline = Math.max(deadline, Date.now() + CONFIG.battleTimeoutMs);
+        if (manualNoted !== manual) {
+          log(`  ability script ${manual} on battle ${battleId}`
+            + ' - waiting for you to finish it (or Resume / pick a mode)');
+        }
+      } else if (manualNoted) {
+        log(`  ability script has battle ${battleId} again`);
+      }
+      manualNoted = manual;
+
+      const mine = st && sameBattle(st.lastBattleId, battleId);
+      if (!engaged && mine) {
         engaged = true;
         log(`  ability script engaged battle ${battleId}`);
       }
-      if (!engaged && Date.now() > engageBy) {
+      // Still holding an earlier raid: it can't engage until that hold wakes.
+      if (!engaged && st?.status === 'holding' && !mine) {
+        engageBy = Math.max(engageBy, Date.now() + CONFIG.engageWaitMs);
+        if (!busyElsewhereLogged) {
+          busyElsewhereLogged = true;
+          log(`  ability script still holding battle ${st.lastBattleId} - waiting for it to let go`);
+        }
+      }
+      if (!engaged && !manual && Date.now() > engageBy) {
         log(`  ability script never engaged battle ${battleId}`
           + ` (status ${st?.status ?? 'none'}, on ${st?.lastBattleId ?? 'nothing'})`, 'err');
         return 'not-engaged';
       }
 
-      const outcome = battleOutcome(battleId);
+      const holding = mine && st.status === 'holding';
+      if (holding) {
+        if (CONFIG.leaveOnHold) {
+          log(`  party down in battle ${battleId} - leaving it joined, back to the raid list`);
+          setPhase('returning to raid list', true);
+          try { await navigateToRaidList(); } catch (_) { /* next tick retries */ }
+          await waitFor(onRaidList, CONFIG.setupWaitMs);
+          syncBattleFlag();
+          return 'held-left';
+        }
+        deadline = Math.max(deadline, Date.now() + CONFIG.battleTimeoutMs);
+        if (!holdLogged) {
+          holdLogged = true;
+          log(`  party down in battle ${battleId} - staying until the raid ends`);
+        }
+      }
+
+      let outcome = manual ? null : battleOutcome(battleId);
+      if (outcome === 'aborted') {
+        abortedSince = abortedSince ?? Date.now();
+        if (Date.now() - abortedSince < CONFIG.abortedGraceMs) outcome = null;
+      } else {
+        abortedSince = null;
+      }
       if (outcome) {
         log(`  battle ${battleId} finished: ${outcome}`);
         state.fought += 1;
         await leaveBattleToRaidList(battleId);
         return outcome;
       }
-      if (!syncBattleFlag() || state.battleId !== battleId) return 'left';
+      if (!syncBattleFlag() || !sameBattle(state.battleId, battleId)) {
+        goneSince = goneSince ?? Date.now();
+        if (Date.now() - goneSince >= CONFIG.leftGraceMs) return 'left';
+      } else {
+        goneSince = null;
+      }
 
-      // A raid can run for minutes. Say so periodically, or a working run is
-      // indistinguishable from a hung one.
+      // Expired: navigate only, as for a hold left behind.
+      if (Date.now() >= timerCheckAt) {
+        timerCheckAt = Date.now() + CONFIG.raidTimerCheckMs;
+        let secs = null;
+        try { secs = await raidSecondsLeft(battleId); } catch (_) { /* next check */ }
+        if (secs != null && secs < CONFIG.raidLeaveBelowS) {
+          log(`  raid timer of battle ${battleId} at ${Math.max(0, Math.round(secs))}s - back to the raid list`);
+          setPhase('returning to raid list', true);
+          try { await navigateToRaidList(); } catch (_) { /* next tick retries */ }
+          await waitFor(onRaidList, CONFIG.setupWaitMs);
+          syncBattleFlag();
+          return 'expired';
+        }
+      }
+
       if (Date.now() - lastNote > CONFIG.fightNoteMs) {
         lastNote = Date.now();
-        setPhase(`fighting battle ${battleId} (${Math.round((Date.now() - started) / 1000)}s)`, true);
+        const secs = Math.round((Date.now() - startedAt) / 1000);
+        setPhase(holding
+          ? `holding battle ${battleId} for the raid to end (${secs}s, ${st?.holding?.reloads ?? 0} reloads)`
+          : manual
+            ? `battle ${battleId}: ability script ${manual}, waiting for you (${secs}s)`
+            : `fighting battle ${battleId} (${secs}s)`, true);
       }
       await sleep(1000);
     }
@@ -1028,28 +1229,15 @@
     return 'timeout';
   }
 
-  // raid.py: unconfirmed.png -> click -> batch_check.png, looping until clear.
-  async function confirmResults() {
-    const pending = entriesOf(await unverified());
-    if (!pending.length) return 0;
-    setPhase(`confirming ${pending.length} result(s)`, true);
-    await confirmAllResults();
-    state.confirmed += pending.length;
-    log(`confirmed ${pending.length} result(s)`, 'ok');
-    await nap(CONFIG.stepDelayMs);
-    return pending.length;
-  }
-
   // ---------------------------------------------------------------- driver --
 
-  const account = { rank: null, partyIds: [] };
+  const account = { rank: null, playerId: null, partyIds: [] };
 
-  // Rank and parties are used to filter the API list and to fill a direct join.
-  // Screen mode needs neither, so a failure here is logged and shrugged off.
   async function loadAccount() {
     try {
       const [acct, parties] = await Promise.all([me(), partyList()]);
       account.rank = acct?.rank ?? acct?.player_info?.rank ?? null;
+      account.playerId = acct?.a_player_id ?? acct?.player_info?.a_player_id ?? null;
       account.partyIds = parties || [];
     } catch (err) {
       log(`could not read account info (${String(err).slice(0, 100)})`, 'err');
@@ -1059,185 +1247,234 @@
 
   async function refresh() {
     syncBattleFlag();
-    // The ability script may install after this one did; re-evaluate rather than
-    // leaving a warning up that stopped being true.
+    // The ability script may install after this one.
     checkWarning();
     const pts = await questPoints();
     els.ap.textContent = `${pts.ap ?? '--'}/${pts.max_ap ?? '--'}`;
     els.bp.textContent = `${pts.bp ?? '--'}/${pts.max_bp ?? '--'}`;
 
-    // The list read is allowed to fail. Screen mode does not need it -- the rows
-    // on screen are the list -- so a bundle that answers the raid-request call
-    // differently must not take the whole loop down with it.
     let entries = [];
     try {
       entries = entriesOf(await raidRequests());
       state.apiList = true;
     } catch (err) {
       if (state.apiList !== false) {
-        log(`raid list API unavailable (${String(err).slice(0, 100)});`
-          + ' reading the rows off the screen instead', 'err');
+        log(`raid list API unavailable (${String(err).slice(0, 100)}); using the drawn rows`, 'err');
       }
       state.apiList = false;
     }
-    // raid.py counted battle_count.png icons for this; the list says it outright,
-    // so in-flight is recomputed every tick rather than carried in a counter.
-    state.inFlight = entries.filter((e) => e.is_joined).length;
-    state.listed = entries.length;
-    const joinable = joinableEntries(entries, account.rank, pts.bp);
-    const target = state.inFlight < CONFIG.maxConcurrentRaids
-      ? pickTarget(joinable, state.inFlight) : null;
 
-    // Without the API list, in-flight comes off the screen: the rows say which
-    // raids this account has already joined.
-    if (!entries.length && state.apiList === false) {
-      const rows = raidRowPanels();
-      state.listed = rows.length;
-      state.inFlight = rows.filter((r) => r.data?.is_joined).length;
+    let info = null;
+    try { info = await joinInfo(); } catch (_) { info = null; }
+    state.maxJoin = info?.max ?? null;
+    // In flight per the server; the list's is_joined rows if it won't say.
+    state.inFlight = info?.count ?? entries.filter((e) => e.is_joined).length;
+    if (state.apiList === false && info?.count == null && onRaidList()) {
+      state.inFlight = raidRows().filter((r) => r.record.is_joined).length;
     }
+    state.listed = entries.length;
 
-    els.flight.textContent = `${state.inFlight}/${CONFIG.maxConcurrentRaids}`;
-    renderRows(entries, joinable, target);
-    return { points: pts, entries, joinable, target };
+    state.unclaimed = info?.unclaimed ?? 0;
+
+    const serverMax = state.maxJoin ?? CONFIG.fallbackMaxRaids;
+    const cap = CONFIG.maxConcurrentRaids == null
+      ? serverMax : Math.min(CONFIG.maxConcurrentRaids, serverMax);
+    const used = state.inFlight + state.unclaimed;
+    const joinable = joinableEntries(entries, account.rank, pts.bp);
+    const target = used < cap ? pickTarget(joinable, state.inFlight) : null;
+
+    els.flight.textContent = `${state.inFlight}${state.unclaimed ? `+${state.unclaimed}` : ''}/${cap}`;
+    renderRows(entries, joinable, target, pts.bp);
+    return { points: pts, entries, joinable, target, cap, used };
   }
 
-  /**
-   * One pass of raid.py's priority chain. Same order, same precedence; each branch
-   * returns the wait before the next pass.
-   */
+  const STUCK = ['unattended', 'timeout', 'never-entered', 'not-engaged', 'stalled', 'error'];
+
+  // One pass of raid.py's priority chain; returns the wait before the next.
   async function tick(budget) {
-    // raid.py: in_battle.png -- the fight outranks everything else on screen.
+    // raid.py: in_battle.png outranks everything.
     if (syncBattleFlag()) {
       const id = state.battleId;
-      log(`already in battle ${id}`);
-      await waitForBattle(id);
+      log(`in battle ${id}`);
+      return await afterBattle(id, await waitForBattle(id));
+    }
+    // A result screen left over from a battle walked out of by hand.
+    if (onResultScreen()) {
+      log('on a result screen - leaving it');
+      if (!await leaveResultScreen() && !onRaidList()) await navigateToRaidList();
       return CONFIG.stepDelayMs;
     }
 
-    // raid.py: unconfirmed.png + batch_check.png. Confirming is what frees a slot,
-    // so it runs before anything looks at how many raids are in flight.
-    try {
-      if (await confirmResults()) return CONFIG.stepDelayMs;
-    } catch (err) {
-      log(`  could not confirm results: ${String(err).slice(0, 120)}`, 'err');
-    }
+    // raid.py: unconfirmed.png + batch_check.png. Frees slots, and
+    // _touchRaidPanel refuses while one is pending.
+    if (await claimPendingResults()) return CONFIG.stepDelayMs;
 
-    const { target } = await refresh();
+    const { target, cap, used } = await refresh();
 
-    // raid.py: `count == 3` -- every slot busy, nothing to do but wait for one of
-    // them to finish and turn into an unconfirmed result.
-    if (state.inFlight >= CONFIG.maxConcurrentRaids) {
-      setPhase(`${state.inFlight} raids in flight, waiting for a result`);
+    if (used >= cap) {
+      setPhase(state.unclaimed
+        ? `${state.inFlight} in flight + ${state.unclaimed} unclaimed, retrying the claim`
+        : `${state.inFlight} raids in flight, waiting for one to end`);
       return CONFIG.listIdleMs;
     }
-
-    // raid.py: no_raid.png -> event_reload + regular. The list is just re-read.
-    // In screen mode a missing target is not a reason to stop: the row index is
-    // the policy, and the rows are on screen whether the API answered or not.
-    if (!target && !CONFIG.useScreens) {
+    // Without the API list the drawn rows decide, positionally.
+    if (!target && (state.apiList !== false || !CONFIG.useScreens)) {
       setPhase(`${state.listed} listed, none joinable`);
       return CONFIG.listIdleMs;
     }
 
-    // ------------------------------------------------------- screen mode --
+    if (target) {
+      const hp = target.enemy_max ? (100 * target.enemy_hp / target.enemy_max).toFixed(1) : '?';
+      log(`target: Lv${target.enemy_level ?? '?'} ${target.enemy_name ?? '?'}`
+        + ` battle=${target.a_battle_id} bp=${target.battle_bp ?? '?'} hp=${hp}%`
+        + ` left=${target.time_left ?? '?'}`);
+      const bp = await ensureBp(target.battle_bp ?? 0, budget);
+      if (target.battle_bp != null && bp < target.battle_bp) {
+        setPhase(`BP ${bp} < ${target.battle_bp}, waiting`);
+        return CONFIG.listIdleMs;
+      }
+    }
+
     if (CONFIG.useScreens) {
-      if (!target && state.apiList !== false) {
-        setPhase(`${state.listed} listed, none joinable`);
-        return CONFIG.listIdleMs;
-      }
       setPhase(target
-        ? `joining ${target.enemy_name ?? target.a_battle_id} by screen`
-        : `joining row #${state.inFlight} by screen`, true);
-
+        ? `joining Lv${target.enemy_level ?? '?'} ${target.enemy_name ?? target.a_battle_id}`
+        : `joining row #${state.inFlight}`, true);
       const outcome = await joinViaScreens(target, state.inFlight);
-      log(`  join walk: ${outcome}`, outcome === 'joined' || outcome === 'in-battle' ? 'ok' : 'err');
-
-      if (outcome === 'joined' || outcome === 'in-battle') {
-        state.joined += 1;
-        els.joined.textContent = state.joined;
-        // The client navigates into the battle itself; wait for whichever battle
-        // it lands in rather than assuming the one that was picked.
-        for (let i = 0; i < 20 && !syncBattleFlag() && !state.abort; i += 1) await sleep(500);
-        if (syncBattleFlag()) await waitForBattle(state.battleId);
-        return CONFIG.stepDelayMs;
+      const ok = outcome === 'joined' || outcome === 'in-battle';
+      log(`  join: ${outcome}${lastConfirmPopup ? ` (via ${lastConfirmPopup})` : ''}`, ok ? 'ok' : 'err');
+      if (!ok) {
+        if (outcome === 'refused: unconfirmed results') await claimPendingResults();
+        if (outcome !== 'already-joined' && !onRaidList() && !syncBattleFlag()) {
+          await navigateToRaidList();
+          await waitFor(onRaidList, CONFIG.setupWaitMs);
+        }
+        return outcome === 'aborted' ? 0 : CONFIG.listIdleMs;
       }
-      if (outcome === 'already-joined') return CONFIG.stepDelayMs;
-      // Anything else leaves the screen somewhere unknown. Go back to the list
-      // and let the next pass start clean, the way raid.py's `continue` did.
-      navigateToRaidList();
-      await nap(CONFIG.screenDwellMs);
-      return CONFIG.listIdleMs;
+      state.joined += 1;
+      els.joined.textContent = state.joined;
+      // The client navigates itself; take whichever battle it lands in.
+      const want = target?.a_battle_id ?? lastJoin.battleId;
+      await waitFor(() => syncBattleFlag(), CONFIG.battleAppearMs);
+      if (!state.inBattle) {
+        log(`  joined but no battle appeared (wanted ${want ?? '?'})`, 'err');
+        return await afterBattle(want, 'never-entered');
+      }
+      if (want != null && !sameBattle(state.battleId, want)) {
+        log(`  joined ${want}, scene is ${state.battleId} - taking it`);
+      }
+      const id = state.battleId;
+      return await afterBattle(id, await waitForBattle(id));
     }
 
-    // ---------------------------------------------------------- API mode --
-    const hp = target.enemy_max ? (100 * target.enemy_hp / target.enemy_max).toFixed(1) : '?';
-    log(`target: ${target.enemy_name ?? '?'} Lv${target.enemy_level ?? '?'} `
-      + `battle=${target.a_battle_id} bp=${target.battle_bp ?? '?'} hp=${hp}% `
-      + `left=${target.time_left ?? '?'}`);
-
-    // raid.py: refill.png -> use.png -> OK.png (off by default, see CONFIG).
-    const bp = await ensureBp(target.battle_bp ?? 0, budget);
-    if (target.battle_bp != null && bp < target.battle_bp) {
-      setPhase(`BP ${bp} < ${target.battle_bp}, waiting`);
-      return CONFIG.listIdleMs;
-    }
-
-    // raid.py: eido_pick.png -> eido_choose.png occurrence 1.
-    setPhase(`joining ${target.enemy_name ?? target.a_battle_id}`, true);
+    // Direct API: party and summon supplied here.
+    setPhase(`joining ${target.enemy_name ?? target.a_battle_id} (API)`, true);
     const episode = (target.episodes || [{}])[0];
-    const element = episode?.previous_support_summon_element_type
-      ?? target.recommended_element_type;
-    const params = joinParams(target, await supporters(element), account.partyIds);
-
-    if (!params.battleId || params.summonId == null || params.partyId == null) {
-      log(`  incomplete join params ${JSON.stringify(params)}, skipping`, 'err');
+    const element = episode?.previous_support_summon_element_type ?? target.recommended_element_type;
+    const p = joinParams(target, await supporters(element), account.partyIds);
+    if (!p.battleId || p.summonId == null || p.partyId == null) {
+      log(`  incomplete join params ${JSON.stringify(p)}, skipping`, 'err');
       return CONFIG.listIdleMs;
     }
-
-    // The game's own pre-join check, non-fatal: raid.py never had it, and a bundle
-    // without the method must not block the join.
-    try {
-      const check = await checkBattlePoint(params.battleId);
-      if (check && check.is_enough_battle_point === false) {
-        log('  server says not enough BP for this raid', 'err');
-        return CONFIG.listIdleMs;
-      }
-    } catch (_) { /* optional */ }
-
-    // Observed client order: PUT /a_parties/{id} then POST /a_battles/{id}.
-    await selectParty(params.partyId);
+    await selectParty(p.partyId);
     await nap(CONFIG.stepDelayMs);
-    const res = await joinBattle(params.battleId, params.summonId, params.partyId,
-      params.questType, params.elementType);
+    const res = await joinBattle(p.battleId, p.summonId, p.partyId, p.questType, p.elementType);
+    if (res?.cannot_progress_info) {
+      log(`  refused: ${res.cannot_progress_info.type}`, 'err');
+      return CONFIG.listIdleMs;
+    }
     state.joined += 1;
     els.joined.textContent = state.joined;
-    const battleId = res?.next_info?.id ?? res?.a_battle_id ?? params.battleId;
-    log(`joined battle ${battleId} (party ${params.partyId}, summon ${params.summonId})`, 'ok');
-
-    // raid.py: go_to_quest.png -- into the fight.
+    log(`joined battle ${p.battleId} (party ${p.partyId}, summon ${p.summonId})`, 'ok');
     await nap(CONFIG.stepDelayMs);
-    navigateToBattle(target, res, battleId);
-    await nap(CONFIG.screenDwellMs);
-    await waitForBattle(battleId);
+    navigateToBattle(target, p.battleId);
+    return await afterBattle(p.battleId, await waitForBattle(p.battleId));
+  }
+
+  async function afterBattle(battleId, outcome) {
+    const stuck = STUCK.includes(outcome);
+    log(`  battle ${battleId}: ${outcome}`, outcome === 'win' ? 'ok' : (stuck ? 'err' : ''));
+    if (outcome === 'aborted' && state.abort) return 0;
+    state.stuck = stuck ? state.stuck + 1 : 0;
+    if (outcome === 'unattended') {
+      stop('no ability script in this frame - nothing would fight the joined raids');
+      return 0;
+    }
+    if (state.stuck >= CONFIG.maxStuckInARow) {
+      stop(`${state.stuck} battles in a row never finished (last: ${outcome})`);
+      return 0;
+    }
+    if (stuck && !onRaidList()) {
+      // Possibly live: navigate only.
+      try { await navigateToRaidList(); } catch (_) { /* next tick */ }
+      await waitFor(onRaidList, CONFIG.setupWaitMs);
+    }
+    await claimPendingResults();
     return CONFIG.stepDelayMs;
   }
+
+  // ------------------------------------------------------- error recovery --
+
+  // The client's HttpConnection: 401/440 opens "Session error / Connection
+  // failed. Go to the top page.", sets componentCache aborted_connection and
+  // leaves every later request unanswered; its OK posts "reload". 408 opens "A
+  // server error occured. Please try to connect again."; OK retries (twice,
+  // then reloads). Unhandled, a run froze on either.
+  const ERROR_TEXT = /session error|connection failed|server error occur/i;
+  const errorPopup = () =>
+    visiblePopupNodes().find((p) => ERROR_TEXT.test(nodeTexts(p).join(' ')));
+  const connectionAborted = () => {
+    try { return !!kh.createInstance('componentCache').get('aborted_connection'); } catch (_) { return false; }
+  };
+  // The client's own reload (a fresh session through the parent page);
+  // location.reload() if that isn't there.
+  let reloading = false;
+  const reloadGame = (why) => {
+    reloading = true;
+    log(`reloading the game: ${why}`, 'err');
+    try { kh.postMessage('reload'); } catch (_) { location.reload(); }
+    setTimeout(() => location.reload(), 15000);
+  };
+
+  let errorPressedAt = 0;
+  let abortedAt = null;
+  // On a timer beside the loop: the loop itself may be stuck on a request.
+  function watchErrors() {
+    if (!state.running && !store.get(RUN_KEY)) return;
+    const popup = errorPopup();
+    if (popup) {
+      if (Date.now() - errorPressedAt < CONFIG.repressMs) return;
+      errorPressedAt = Date.now();
+      log(`error popup: "${nodeTexts(popup).join(' ').slice(0, 90)}" - pressing its OK`, 'err');
+      const ok = ['blue_btn', 'btn_ok', 'btn_blue'].map((n) => findVisibleWidget(n, popup)).find(Boolean);
+      if (!ok || !rawPress(ok)) reloadGame('error popup without a button');
+      return;
+    }
+    if (!connectionAborted()) { abortedAt = null; return; }
+    abortedAt = abortedAt ?? Date.now();
+    if (Date.now() - abortedAt > CONFIG.repressMs) {
+      abortedAt = Date.now();
+      reloadGame('connection aborted, no popup');
+    }
+  }
+
+  // Kept while running; a stop by hand or with a reason clears it.
+  const RUN_KEY = 'khRaid.running';
 
   async function runLoop() {
     await loadAccount();
     const budget = { left: CONFIG.refillBp ? CONFIG.maxRefillsPerRun : 0 };
-
     while (state.running && !state.abort) {
       let wait = CONFIG.pollMs;
+      slowAbility();
       try {
+        try { watchRouter(); } catch (_) { /* re-armed next tick */ }
         wait = (await tick(budget)) ?? CONFIG.pollMs;
         state.errors = 0;
       } catch (err) {
         state.errors += 1;
         log(`${String(err).slice(0, 160)} (${state.errors})`, 'err');
-        // raid.py: server_error.png -> click, F5, enter.
         if (CONFIG.reloadOnError && state.errors >= CONFIG.errorsBeforeReload) {
-          log('too many failures in a row, reloading the page', 'err');
-          location.reload();
+          reloadGame(`${state.errors} failures in a row`);
           return;
         }
         wait = CONFIG.listIdleMs;
@@ -1249,13 +1486,15 @@
 
   async function start() {
     if (state.running) return;
-    if (typeof kh === 'undefined' || typeof kh.createInstance !== 'function') {
+    if (!apiReady()) {
       log('game not ready in this frame', 'err');
       return;
     }
+    store.set(RUN_KEY, '1');
     state.running = true;
     state.abort = false;
     state.errors = 0;
+    state.stuck = 0;
     els.go.textContent = 'Stop';
     els.go.classList.add('stop');
     els.dot.classList.add('on');
@@ -1264,6 +1503,10 @@
     } catch (err) {
       log(String(err).slice(0, 200), 'err');
     } finally {
+      // Kept only to resume after a reload, or after an error popup / dead
+      // connection that the watchdog reloads.
+      if (!reloading && !errorPopup() && !connectionAborted()) store.del(RUN_KEY);
+      restoreAbility();
       state.running = false;
       state.abort = false;
       els.go.textContent = 'Start Running';
@@ -1273,71 +1516,119 @@
     }
   }
 
-  // raid.py's esc killswitch, minus the process kill: stop after the current step
-  // rather than mid-call.
-  function stop() {
+  function stop(reason) {
     if (!state.running) return;
     state.abort = true;
-    log('stopping after the current step...');
+    store.del(RUN_KEY);
+    log(reason ? `stopping: ${reason}` : 'stopping after the current step...', reason ? 'err' : '');
   }
 
   // -------------------------------------------------------------------- UI --
 
+  // Same look as the ability script's panel.
   const css = `
-    #kh-raid { position: fixed; top: 12px; right: 12px; z-index: 2147483647;
-      width: 274px; font: 12px/1.45 ui-sans-serif, system-ui, sans-serif;
-      color: #e8eaf0; background: #14161cf2; border: 1px solid #2c3140;
-      border-radius: 10px; box-shadow: 0 8px 28px #0009; user-select: none; }
+    #kh-raid { position: fixed; top: 8px; right: 8px; z-index: 2147483647; width: 400px;
+      max-height: 92vh; display: flex; flex-direction: column; background: rgba(0,0,0,.88);
+      color: #ddd; font: 11px/1.35 Consolas, monospace; border: 1px solid #555;
+      border-radius: 4px; }
     #kh-raid * { box-sizing: border-box; }
-    #kh-raid .hd { display: flex; align-items: center; gap: 8px; padding: 9px 11px;
-      border-bottom: 1px solid #262b38; cursor: move; }
-    #kh-raid .hd b { font-size: 12px; font-weight: 650; letter-spacing: .2px; flex: 1; }
-    #kh-raid .dot { width: 7px; height: 7px; border-radius: 50%; background: #4b5263; }
-    #kh-raid .dot.on { background: #3ddc91; box-shadow: 0 0 7px #3ddc91aa; }
-    #kh-raid .dot.busy { background: #f0b46a; box-shadow: 0 0 7px #f0b46aaa; }
-    #kh-raid .min { cursor: pointer; opacity: .55; padding: 0 3px; }
-    #kh-raid .min:hover { opacity: 1; }
-    #kh-raid .bd { padding: 10px 11px 11px; }
+    #kh-raid button { background: #444; color: #ddd; border: 1px solid #666;
+      border-radius: 3px; padding: 1px 7px; cursor: pointer; font: inherit; }
+    #kh-raid button:hover { filter: brightness(1.2); }
+    #kh-raid input, #kh-raid select { background: #111; color: #eee; border: 1px solid #555;
+      font: inherit; }
+    #kh-raid .hd { display: flex; gap: 4px; align-items: center; padding: 3px 6px;
+      background: #222; user-select: none; cursor: move; touch-action: none; }
+    #kh-raid .hd .title { flex: 1; }
+    #kh-raid .dot { width: 7px; height: 7px; border-radius: 50%; background: #555; }
+    #kh-raid .dot.on { background: #2a6; }
+    #kh-raid .dot.busy { background: #e93; }
+    #kh-raid .bd { display: flex; flex-direction: column; gap: 4px; padding: 4px 6px;
+      min-height: 0; overflow: auto; }
     #kh-raid.collapsed .bd { display: none; }
-    #kh-raid .pts { display: flex; gap: 10px; font-variant-numeric: tabular-nums;
-      color: #9aa3b5; margin-bottom: 4px; }
-    #kh-raid .pts b { color: #e8eaf0; font-weight: 600; }
-    #kh-raid .battle { font-size: 10px; padding: 1px 6px; border-radius: 4px;
-      background: #232836; color: #79839a; margin-left: auto; }
-    #kh-raid .battle.on { background: #1d3327; color: #6fd39a; }
-    #kh-raid .stats { display: flex; gap: 10px; color: #79839a; font-size: 11px;
-      margin-bottom: 6px; font-variant-numeric: tabular-nums; }
-    #kh-raid .stats b { color: #c3cad8; font-weight: 600; }
-    #kh-raid .phase { color: #79839a; font-size: 11px; margin-bottom: 8px;
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #kh-raid .rows { max-height: 150px; overflow-y: auto; margin-bottom: 8px; }
-    #kh-raid .row { display: flex; align-items: center; gap: 7px; padding: 3px 0;
-      border-bottom: 1px solid #1e222c; }
-    #kh-raid .row:last-child { border-bottom: 0; }
-    #kh-raid .nm { flex: 1; color: #c3cad8; overflow: hidden;
-      text-overflow: ellipsis; white-space: nowrap; }
-    #kh-raid .meta { color: #79839a; font-size: 11px; font-variant-numeric: tabular-nums; }
-    #kh-raid .tag { font-size: 10px; padding: 1px 5px; border-radius: 4px;
-      background: #232836; color: #9aa3b5; }
-    #kh-raid .tag.pick { background: #1c2b4a; color: #86aaf5; }
-    #kh-raid .tag.in { background: #1d3327; color: #6fd39a; }
-    #kh-raid .tag.skip { background: #2a1e22; color: #d3808f; }
-    #kh-raid label.opt { display: flex; align-items: center; gap: 6px;
-      color: #9aa3b5; font-size: 11px; margin-bottom: 8px; cursor: pointer; }
-    #kh-raid button { width: 100%; padding: 8px; border: 0; border-radius: 7px;
-      font: inherit; font-weight: 650; cursor: pointer; background: #3b6df5; color: #fff; }
-    #kh-raid button:hover { filter: brightness(1.1); }
-    #kh-raid button.stop { background: #d3455b; }
-    #kh-raid button.sub { margin-top: 6px; background: #2b3242; font-weight: 550; }
-    #kh-raid .warn { margin-top: 8px; padding: 6px 7px; border-radius: 6px;
-      background: #2a1e22; color: #e8879a; font-size: 11px; }
-    #kh-raid .log { margin-top: 9px; max-height: 96px; overflow-y: auto;
-      font: 11px/1.5 ui-monospace, monospace; color: #8b94a8;
-      background: #0f1116; border: 1px solid #21262f; border-radius: 6px; padding: 6px 7px; }
+    #kh-raid .pts, #kh-raid .stats { display: flex; gap: 10px; align-items: center; color: #aaa; }
+    #kh-raid .pts b, #kh-raid .stats b { color: #eee; font-weight: normal; }
+    #kh-raid .battle { margin-left: auto; padding: 0 5px; border: 1px solid #555;
+      border-radius: 3px; color: #888; }
+    #kh-raid .battle.on { color: #9f9; border-color: #2a6; }
+    #kh-raid .phase { color: #9f9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #kh-raid .rows { max-height: 150px; overflow-y: auto; border-top: 1px solid #333;
+      border-bottom: 1px solid #333; }
+    #kh-raid .row { display: flex; align-items: center; gap: 7px; padding: 1px 0; }
+    #kh-raid .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #ddd; }
+    #kh-raid .meta { white-space: nowrap; color: #888; }
+    #kh-raid .tag { color: #aaa; }
+    #kh-raid .tag.pick { color: #9cf; }
+    #kh-raid .tag.in { color: #9f9; }
+    #kh-raid .tag.skip { color: #f77; }
+    #kh-raid label.opt { display: flex; align-items: center; gap: 6px; color: #aaa; cursor: pointer; }
+    #kh-raid .btns { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+    #kh-raid button.go { background: #2a6; }
+    #kh-raid button.go.stop { background: #a33; }
+    #kh-raid .warn { color: #f77; }
+    #kh-raid .log { min-height: 60px; max-height: 25vh; overflow: auto; color: #9cf;
+      border-top: 1px solid #444; padding-top: 4px; user-select: text; }
     #kh-raid .log div { white-space: pre-wrap; word-break: break-word; }
-    #kh-raid .log .err { color: #e8879a; }
-    #kh-raid .log .ok { color: #6fd39a; }
+    #kh-raid .log .err { color: #f77; }
+    #kh-raid .log .ok { color: #9f9; }
   `;
+
+  const store = {
+    get(key) { try { return localStorage.getItem(key); } catch (_) { return null; } },
+    set(key, value) { try { localStorage.setItem(key, value); } catch (_) {} },
+    del(key) { try { localStorage.removeItem(key); } catch (_) {} }
+  };
+
+  // As the ability script's panel: drag by the header (pointer capture keeps
+  // moves coming when the cursor outruns it), double-click to go back to the
+  // corner. Kept across loads, clamped so the header stays on screen.
+  const POS_KEY = 'khRaid.panelPos';
+  function makePlaceable(root, head) {
+    const place = (left, top) => {
+      const x = Math.min(Math.max(0, left), Math.max(0, window.innerWidth - root.offsetWidth));
+      const y = Math.min(Math.max(0, top), Math.max(0, window.innerHeight - head.offsetHeight));
+      root.style.left = `${x}px`;
+      root.style.top = `${y}px`;
+      root.style.right = 'auto';
+    };
+    const savePlace = () => {
+      if (root.style.right !== 'auto') return;
+      store.set(POS_KEY, JSON.stringify(
+        { left: parseFloat(root.style.left), top: parseFloat(root.style.top) }));
+    };
+    const resetPlace = () => {
+      Object.assign(root.style, { left: 'auto', top: '8px', right: '8px' });
+      store.del(POS_KEY);
+    };
+    head.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || event.target.closest('button')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const box = root.getBoundingClientRect();
+      const dx = event.clientX - box.left;
+      const dy = event.clientY - box.top;
+      head.setPointerCapture(event.pointerId);
+      const move = (e) => place(e.clientX - dx, e.clientY - dy);
+      const up = () => {
+        head.removeEventListener('pointermove', move);
+        head.removeEventListener('pointerup', up);
+        head.removeEventListener('pointercancel', up);
+        savePlace();
+      };
+      head.addEventListener('pointermove', move);
+      head.addEventListener('pointerup', up);
+      head.addEventListener('pointercancel', up);
+    });
+    head.addEventListener('dblclick', (event) => {
+      if (!event.target.closest('button')) resetPlace();
+    });
+    window.addEventListener('resize', () => {
+      if (root.style.right === 'auto') place(parseFloat(root.style.left), parseFloat(root.style.top));
+    });
+    let saved = null;
+    try { saved = JSON.parse(store.get(POS_KEY) || 'null'); } catch (_) { saved = null; }
+    if (Number.isFinite(saved?.left) && Number.isFinite(saved?.top)) place(saved.left, saved.top);
+  }
 
   function buildUI() {
     const style = document.createElement('style');
@@ -1347,24 +1638,26 @@
     const root = document.createElement('div');
     root.id = 'kh-raid';
     root.innerHTML = `
-      <div class="hd">
-        <span class="dot"></span><b>Raid Runner</b><span class="min" title="Collapse">-</span>
+      <div class="hd" title="Kéo để di chuyển, double-click để về góc phải">
+        <span class="dot"></span><span class="title">Raid Runner</span><button class="min">–</button>
       </div>
       <div class="bd">
-        <div class="pts">AP <b class="ap">--</b> &nbsp; BP <b class="bp">--</b>
-          &nbsp; Rank <b class="rank">--</b><span class="battle">not in battle</span></div>
-        <div class="stats">in flight <b class="flight">0/3</b>
-          &nbsp; joined <b class="joined">0</b>
-          &nbsp; confirmed <b class="conf">0</b></div>
+        <div class="pts">AP <b class="ap">--</b> BP <b class="bp">--</b>
+          Rank <b class="rank">--</b><span class="battle">not in battle</span></div>
+        <div class="stats">in flight <b class="flight">--</b>
+          joined <b class="joined">0</b> claimed <b class="conf">0</b></div>
         <div class="phase">idle</div>
         <div class="rows"></div>
         <label class="opt"><input type="checkbox" class="screens" checked>
           Walk the real screens (game picks party &amp; summon)</label>
+        <label class="opt"><input type="checkbox" class="hold" checked>
+          Party wiped: leave the raid and join the next</label>
         <label class="opt"><input type="checkbox" class="weakest">
           Join the weakest raid instead of row #(in flight)</label>
-        <button class="go">Start Running</button>
-        <button class="sub confirm">Confirm pending results</button>
-        <button class="sub leave">Leave battle -&gt; raid list</button>
+        <div class="btns"><button class="go">Start Running</button>
+          <button class="confirm">Claim results</button>
+          <button class="leave">Leave battle -&gt; raid list</button>
+          <span style="flex:1"></span><button class="copy">Copy log</button></div>
         <div class="warn" style="display:none"></div>
         <div class="log"></div>
       </div>`;
@@ -1383,42 +1676,40 @@
       phase: root.querySelector('.phase'),
       rows: root.querySelector('.rows'),
       screens: root.querySelector('.screens'),
+      hold: root.querySelector('.hold'),
       weakest: root.querySelector('.weakest'),
       go: root.querySelector('.go'),
       confirm: root.querySelector('.confirm'),
       leave: root.querySelector('.leave'),
+      copy: root.querySelector('.copy'),
       warn: root.querySelector('.warn'),
       log: root.querySelector('.log')
     });
 
-    els.flight.textContent = `0/${CONFIG.maxConcurrentRaids}`;
-    root.querySelector('.min').onclick = () => root.classList.toggle('collapsed');
+    const toggle = root.querySelector('.min');
+    toggle.onclick = () => {
+      toggle.textContent = root.classList.toggle('collapsed') ? '+' : '–';
+    };
+    // Keep panel keystrokes away from the game.
+    ['keydown', 'keyup', 'keypress'].forEach((type) =>
+      root.addEventListener(type, (event) => event.stopPropagation()));
+    makePlaceable(root, root.querySelector('.hd'));
     els.go.onclick = () => (state.running ? stop() : start());
-    els.confirm.onclick = () => confirmResults().catch((e) => log(String(e).slice(0, 160), 'err'));
-    // Manual walk-out, for a battle that finished while nothing was running.
-    els.leave.onclick = () => leaveBattleToRaidList(currentBattleId());
+    els.confirm.onclick = () => claimPendingResults()
+      .then(() => { els.conf.textContent = state.confirmed; })
+      .catch((e) => log(String(e).slice(0, 160), 'err'));
+    // For a battle that finished while nothing was running.
+    els.leave.onclick = () => (onResultScreen() ? leaveResultScreen()
+      : leaveBattleToRaidList(currentBattleId()));
+    els.copy.onclick = copyLog;
     els.screens.checked = CONFIG.useScreens;
     els.screens.onchange = () => { CONFIG.useScreens = els.screens.checked; };
+    els.hold.checked = CONFIG.leaveOnHold;
+    els.hold.onchange = () => { CONFIG.leaveOnHold = els.hold.checked; };
     els.weakest.checked = CONFIG.pick === 'weakest';
     els.weakest.onchange = () => { CONFIG.pick = els.weakest.checked ? 'weakest' : 'positional'; };
 
-    // drag by header
-    const hd = root.querySelector('.hd');
-    let dx = 0, dy = 0, dragging = false;
-    hd.addEventListener('mousedown', (e) => {
-      dragging = true; dx = e.clientX - root.offsetLeft; dy = e.clientY - root.offsetTop;
-      e.preventDefault();
-    });
-    window.addEventListener('mousemove', (e) => {
-      if (!dragging) return;
-      root.style.left = `${e.clientX - dx}px`;
-      root.style.top = `${e.clientY - dy}px`;
-      root.style.right = 'auto';
-    });
-    window.addEventListener('mouseup', () => { dragging = false; });
-
-    // raid.py bound space (pause) and esc (kill). Both belong to the game in a
-    // browser, so the bindings move up a modifier.
+    // raid.py's space/esc belong to the game in a browser.
     window.addEventListener('keydown', (e) => {
       if (!e.ctrlKey || !e.shiftKey) return;
       if (e.code === 'KeyX') { e.preventDefault(); stop(); }
@@ -1429,8 +1720,12 @@
   function checkWarning() {
     if (!els.warn) return;
     if (!abilityInstalled()) {
-      els.warn.textContent = 'Ability script not detected - raids will be joined '
-        + 'and entered, but nothing will fight them.';
+      els.warn.textContent = 'Ability script not detected - a run stops at the first '
+        + 'joined battle, since nothing would fight it.';
+      els.warn.style.display = '';
+    } else if (abilityState()?.mode === 'off') {
+      els.warn.textContent = 'Ability script is Off - each joined battle waits for you '
+        + 'to play it by hand.';
       els.warn.style.display = '';
     } else {
       els.warn.style.display = 'none';
@@ -1452,7 +1747,33 @@
     while (els.log.children.length > 200) els.log.removeChild(els.log.firstChild);
   }
 
-  function renderRows(entries, joinable, target) {
+  // Nested cross-origin iframe: navigator.clipboard is often refused,
+  // execCommand('copy') works from a click; failing both, select the log.
+  async function copyLog() {
+    const text = [...els.log.children].map((line) => line.textContent).join('\n');
+    let ok = false;
+    try { await navigator.clipboard.writeText(text); ok = true; } catch (_) { /* fall back */ }
+    if (!ok) {
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
+      document.body.appendChild(area);
+      area.select();
+      try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+      area.remove();
+    }
+    if (!ok) {
+      const range = document.createRange();
+      range.selectNodeContents(els.log);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    els.copy.textContent = ok ? `Copied ${els.log.children.length} lines` : 'Selected - press Ctrl+C';
+    setTimeout(() => { els.copy.textContent = 'Copy log'; }, 2000);
+  }
+
+  function renderRows(entries, joinable, target, myBp) {
     els.conf.textContent = state.confirmed;
     els.joined.textContent = state.joined;
     els.rows.innerHTML = '';
@@ -1461,14 +1782,19 @@
       const hp = e.enemy_max ? `${(100 * e.enemy_hp / e.enemy_max).toFixed(0)}%` : '--';
       const isTarget = target && e.a_battle_id === target.a_battle_id;
       const open = joinableIds.has(e.a_battle_id);
+      const why = e.is_own_raid ? 'own'
+        : (account.rank != null && e.require_rank > account.rank) ? `rank ${e.require_rank}`
+          : !canPayBp(e, myBp) ? 'BP' : 'skip';
       const cls = e.is_joined ? 'in' : (isTarget ? 'pick' : (open ? '' : 'skip'));
-      const label = e.is_joined ? 'joined' : (isTarget ? 'next' : (open ? 'open' : 'skip'));
+      const label = e.is_joined ? 'joined' : (isTarget ? 'next' : (open ? 'open' : why));
       const div = document.createElement('div');
       div.className = 'row';
       div.innerHTML = `
-        <span class="nm">${e.enemy_name ?? e.a_battle_id}</span>
+        <span class="nm"></span>
         <span class="meta">${hp} &middot; ${e.battle_bp ?? '?'}BP</span>
         <span class="tag ${cls}">${label}</span>`;
+      div.querySelector('.nm').textContent =
+        `Lv${e.enemy_level ?? '?'} ${e.enemy_name ?? e.a_battle_id}`;
       els.rows.appendChild(div);
     }
     if (!entries.length) {
@@ -1482,7 +1808,6 @@
   // --------------------------------------------------------------- startup --
 
   (async function init() {
-    // raid.py: start_game.png / logo.png -- wait for the game to boot.
     for (let i = 0; i < 120; i += 1) {
       if (typeof kh !== 'undefined' && typeof kh.createInstance === 'function'
           && typeof cc !== 'undefined' && document.body) break;
@@ -1491,20 +1816,37 @@
     if (!document.body) return;
     buildUI();
     checkWarning();
-    try { watchJoins(); } catch (err) {
-      log(`could not watch joins: ${String(err).slice(0, 120)}`, 'err');
+    // kh.createInstance exists before the api classes are registered.
+    setPhase('waiting for the game to load');
+    // A reload lands on top_001; its Start (touch-enabled once the intro has
+    // played) navigates to mypage, where the api classes appear.
+    const resuming = CONFIG.resumeAfterReload && !!store.get(RUN_KEY);
+    let startPressedAt = 0;
+    while (!apiReady()) {
+      const gameStart = findVisibleWidget('top_btn_gamestart_mouse_over');
+      if (resuming && gameStart && gameStart.isTouchEnabled?.() !== false
+          && Date.now() - startPressedAt > CONFIG.repressMs && rawPress(gameStart)) {
+        startPressedAt = Date.now();
+        log('resuming: pressed Start Game');
+      }
+      await sleep(2000);
     }
+    setPhase('idle');
+    try { watchRouter(); } catch (_) { /* re-armed every tick */ }
+    setInterval(() => { try { watchErrors(); } catch (_) { /* next round */ } }, 2000);
 
     window.khRaid = {
       start, stop, refresh, CONFIG, state,
-      raidRequests, unverified, confirmResults, checkBattlePoint, joinBattle,
+      raidRequests, joinInfo, unverifiedResults, claimPendingResults, joinBattle,
       questPoints, supporters, partyList, me, entriesOf, joinableEntries,
       pickTarget, joinParams, ensureBp,
-      joinViaScreens, raidRowPanels, listRows, pressRaidRow, supporterPanels,
-      onSetupScreen, onRaidListScene, pressStartConfirm, inspectScene,
-      waitForBattle, leaveBattleToRaidList, navigateToRaidList, navigateToBattle,
-      syncBattleFlag, battleOutcome, abilityState, pressAdvance, pressWidget,
-      findVisibleWidget, dumpPopups, visiblePopupNodes, popupButtons, clickCanvas,
+      joinViaScreens, joinFromSetupScreen, raidRows, listRows, openRaidList, showRegularTab,
+      supporterPanels, onSetupScreen, onRaidList, onResultScreen, pressStartConfirm,
+      inspectScene, dumpPopups, waitForBattle, raidSecondsLeft, leaveBattleToRaidList,
+      leaveResultScreen,
+      navigateToRaidList, navigateToBattle, syncBattleFlag, battleOutcome, abilityState,
+      pressAdvance, pressAckPopup, pressWidget, findVisibleWidget, visiblePopupNodes,
+      popupButtons, clickCanvas,
       get lastJoin() { return lastJoin; },
       get lastConfirmPopup() { return lastConfirmPopup; }
     };
@@ -1517,6 +1859,10 @@
       await refresh();
     } catch (err) {
       log(`could not read account data: ${String(err).slice(0, 120)}`, 'err');
+    }
+    if (resuming) {
+      log('resuming the run that was going before the reload');
+      start();
     }
   })();
 })();

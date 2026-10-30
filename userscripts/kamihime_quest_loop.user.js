@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name         Kamihime Quest Loop
 // @namespace    local.kamihime.tools
-// @version      1.1.0
+// @version      1.1.5
 // @description  Re-runs the same quest until Stop is pressed, walking the real screens (result -> Retry -> supporter -> Go to Quest -> battle). Userscript port of elem.py.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
+// @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
 // @run-at       document-idle
 // @grant        none
 // @sandbox      raw
@@ -43,7 +44,7 @@
     refillAp: true,
     refillItemIds: [7],
     // Per Start press. Running out stops the loop rather than idling on the popup.
-    maxRefills: 5,
+    maxRefills: 1000,
     // After a battle ends, how long the scene-level advance buttons (btn_next,
     // btn_ok, ...) may be pressed outside popups. Outside that window only
     // popups are touched, so an idle menu screen is never pressed blind.
@@ -56,6 +57,14 @@
     // seconds after the result screen (recorded: Retry 1:11:21, win 1:11:23),
     // and the defeat streak has to see it before another run starts.
     outcomeWaitMs: 10000,
+    // Result screen up, with nothing pressed, this long before Retry; then at
+    // most one Retry per retryRepressMs. Pressed on sight, and again every 1.6s
+    // while a navigation was slow, the loop hit an error every 20-30 runs.
+    retryDelayMs: 3000,
+    retryRepressMs: 10000,
+    // On the result route with no Retry drawn this long: navigate where Retry
+    // goes.
+    resultFallbackMs: 12000,
     // Nothing pressable for this long, off battle: go back to the quest's setup
     // screen with the params recorded from the last real navigation there.
     stallMs: 30000,
@@ -103,10 +112,17 @@
   // face value it reads as "still in battle" and Retry is never pressed, so a
   // scene showing either of those buttons is not a battle.
   const onResultScreen = () => !!(findVisibleWidget('btn_retry') || findVisibleWidget('btn_back_top'));
+  // Route first, as the hoster: in a window without focus the buttons were
+  // still undrawn 10 min on (recorded).
+  const onResultRoute = () => {
+    try {
+      return /^quest\/q_003/.test(String(kh.createInstance('router').getCurrentFragment?.() || ''));
+    } catch (_) { return false; }
+  };
   const currentBattleId = () => {
     const s = runningScene();
     const id = s && typeof s.getBattleId === 'function' ? s.getBattleId() : null;
-    return id != null && onResultScreen() ? null : id;
+    return id != null && (onResultRoute() || onResultScreen()) ? null : id;
   };
   const abilityState = () => window.__kamihimeAbilityPriority || null;
   const abilityInstalled = () => !!window.__kamihimeAbilityPriorityInstalled;
@@ -465,10 +481,34 @@
   // what this script is for, and exactly why every other script deny-lists it.
   // Only ever looked for off a battle scene, so the in-battle menu is never
   // involved.
+  // Keyed on the node: a new result screen builds a new one.
+  let retryWatch = null;   // { node, seenAt, pressedAt }
+
+  // 'wait' while the screen settles or a press is still navigating.
   const pressRetry = () => {
     const w = findVisibleWidget('btn_retry');
     if (!w || !enabled(w)) return null;
-    return pressWidget(w) ? 'btn_retry' : null;
+    const now = Date.now();
+    if (retryWatch?.node !== w) retryWatch = { node: w, seenAt: now, pressedAt: 0 };
+    if (now - Math.max(retryWatch.seenAt, lastActionAt) < CONFIG.retryDelayMs) return 'wait';
+    if (now - retryWatch.pressedAt < CONFIG.retryRepressMs) return 'wait';
+    if (!pressWidget(w)) return null;
+    retryWatch.pressedAt = now;
+    return 'btn_retry';
+  };
+
+  // Result route, Retry not drawn: its reveal crawls without focus.
+  let resultSince = 0;
+  const retryByRoute = () => {
+    if (!onResultRoute()) { resultSince = 0; return null; }
+    const now = Date.now();
+    if (!resultSince) resultSince = now;
+    if (now - Math.max(resultSince, lastActionAt) < CONFIG.resultFallbackMs) return 'wait';
+    const params = setupParams || setupParamsFromScene();
+    if (!params) return null;
+    navigateToSetup(params);
+    resultSince = now;
+    return 'no Retry drawn: navigate to setup';
   };
 
   // q_002 / q_009 both expose the supporter list through this delegate method.
@@ -551,6 +591,26 @@
     return outcome;
   }
 
+  // Story (main) and daily quests fight with no wait between abilities: set on
+  // the ability script's live CONFIG per battle, put back on any other battle
+  // and on stop. The descriptor is kept, so a Leecher getter survives.
+  const FAST_QUEST_TYPES = ['main', 'daily'];
+  let abilityDelaySaved = null;   // { cfg, desc }
+  const setFastAbility = (on) => {
+    const cfg = abilityState()?.config;
+    if (on && cfg && !abilityDelaySaved) {
+      abilityDelaySaved = { cfg, desc: Object.getOwnPropertyDescriptor(cfg, 'abilityDelayMs') };
+      Object.defineProperty(cfg, 'abilityDelayMs', {
+        configurable: true, enumerable: true, writable: true, value: 0
+      });
+      log('  ability delay: 0 (story/daily quest)');
+    } else if (!on && abilityDelaySaved) {
+      Object.defineProperty(abilityDelaySaved.cfg, 'abilityDelayMs', abilityDelaySaved.desc);
+      abilityDelaySaved = null;
+      log('  ability delay restored');
+    }
+  };
+
   // In a battle scene the ability script does the fighting and walks the
   // finished battle out itself; this only records the outcome and, if the
   // scene outstays exitGraceMs, presses next/OK from here.
@@ -559,6 +619,7 @@
       battleSeen = { id: battleId, outcomeAt: null };
       lastBattleId = battleId;
       setPhase(`battle ${battleId}${abilityInstalled() ? '' : ' (no ability script - fight it yourself)'}`, true);
+      setFastAbility(FAST_QUEST_TYPES.includes(runningScene()?.getQuestType?.()));
     }
     const outcome = recordOutcome(battleId);
     if (!outcome) {
@@ -640,7 +701,12 @@
     }
 
     const retry = pressRetry();
+    // Popups only meanwhile: the result screen's own buttons are left alone.
+    if (retry === 'wait') { setPhase('result: waiting to retry', true); return pressAdvance(false); }
     if (retry) { setPhase('result: retry', true); return retry; }
+    const routed = retryByRoute();
+    if (routed === 'wait') { setPhase('result: waiting for Retry', true); return pressAdvance(false); }
+    if (routed) { setPhase('result: retry', true); return routed; }
 
     return pressAdvance(Date.now() - lastBattleEndAt < CONFIG.rewardWindowMs);
   }
@@ -720,6 +786,7 @@
     try {
       await loop();
     } finally {
+      setFastAbility(false);
       state.running = false;
       els.go.textContent = 'Start loop';
       els.go.classList.remove('stop');

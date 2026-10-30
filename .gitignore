@@ -15,9 +15,11 @@ last_status.json
 
 # API sniffer output — contains live session tokens and cookies
 api_dumps/
-.sniff-profile/
-.sniff-cmd.js
-.sniff-out.json
+.sniff-profile*/
+.sniff-cmd*.js
+.sniff-out*.json
+# roulette seed log, carries dmm account ids
+data/roulette_seeds.jsonl
 .playwright-mcp/
 
 # Editor / build
@@ -37,3 +39,25 @@ shit-kamihime-bot/
 
 # Sample / template battle scripts and old copies
 userscripts/*.txt
+
+# token_ttl.py state (live session token) and its log
+.token-ttl*
+
+# Reference spreadsheets
+*.xlsx
+
+# Repo is userscripts-only now; everything below stays local
+bots/
+resource/
+tools/
+data/
+CLAUDE.md
+README.md
+docs/ANDROID.md
+docs/ROULETTE.md
+# local-only userscripts: hoster and mobile ports
+userscripts/kamihime_host.user.js
+userscripts/kamihime_panel.user.js
+userscripts/kamihime_ability_priority.android.user.js
+userscripts/kamihime_ability_priority.safari.user.js
+userscripts/kh_touch_bridge.user.js

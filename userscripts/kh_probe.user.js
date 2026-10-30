@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name         Kamihime Client Probe
 // @namespace    local.kamihime.tools
-// @version      0.5.0
+// @version      0.5.1
 // @description  Dump which game globals exist, what input arrives, and the tail of the client's XHR log.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/*
+// @match        https://r.kamihimeproject.net/front/*
 // @run-at       document-start
 // @grant        none
 // @sandbox      raw

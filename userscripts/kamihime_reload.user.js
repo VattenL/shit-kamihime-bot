@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name         Kamihime Battle Reload
 // @namespace    local.kamihime.tools
-// @version      1.0.0
+// @version      1.0.1
 // @description  Programmatic reload / next-stage / end for the current battle. No hardcoded battle id.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
+// @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
 // @run-at       document-idle
 // @grant        none
 // @sandbox      raw

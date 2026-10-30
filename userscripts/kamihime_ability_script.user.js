@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name         Kamihime Ability Script
 // @namespace    local.kamihime.tools
-// @version      1.11.3
-// @description  Auto (color priority), Script (line by line from a panel), or Off. REC turns a hand-played battle into a script.
+// @version      1.16.6
+// @description  Auto (color priority), Script (line by line from a panel), or Off. REC turns a hand-played battle into a script. Quest loop tab re-runs one quest in Auto.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
+// @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
 // @run-at       document-idle
 // @grant        none
 // @sandbox      raw
@@ -17,50 +18,61 @@
     maxCycles: 100,
     maxAbilitiesPerCycle: 99,
     pollMs: 1100,
-    abilityDelayMs: 1100,
-    afterAttackDelayMs: 2200,
+    abilityDelayMs: 1000,
+    afterAttackDelayMs: 2000,
     forceBurst: true,
-    // Post-battle. A finished battle is left the way the client leaves it: press
-    // next/OK, which posts /a_quests/{id}/next_state then /a_battles/{id}/result
-    // and walks the reward screens. reloadBattle() is NOT that -- it re-POSTs
-    // /a_battles/{id}/start, and on a finished non-raid battle (story episode,
-    // daily) that call fails and the client raises its own error dialog, which
-    // is what broke clearing an episode and batch claiming the rewards.
+    // Post-battle: leave like the client does (next/OK -> next_state, result).
+    // Never reloadBattle() on a finished non-raid battle: its re-POSTed /start
+    // fails and pops the client's error dialog.
     exitOnFinish: true,
     exitTimeoutMs: 45000,
     exitPressMs: 900,
-    // Press ceilings. The result screens hand back the same widget for as long as
-    // they are up, so without these one button gets pressed dozens of times.
+    // Result screens return the same widget while up; uncapped, one button got
+    // pressed dozens of times.
     maxPressesPerButton: 3,
     maxExitPresses: 12,
     maxCanvasTaps: 2,
-    // Reload is only the fallback for a battle that will not walk out, and for a
-    // raid defeat, where the battle stays open and a rebuild re-arms it.
+    // Reload only as a fallback for a raid (stuck exit, defeat). Never
+    // non-raid.
     reloadOnStuckExit: true,
     supportRequestOnDefeat: true,
     reloadDelayMs: 1500,
-    // A run that ends without a win or a defeat (turn guard, cycle cap) performs
-    // no reload, so the scene token never changes and the main loop would never
-    // re-enter. Re-arm instead, bounded per battle.
+    // A wiped raid party doesn't end the raid; others can still kill the boss
+    // (a win for us). Hold, reloading every holdReloadMs, until the raid is
+    // over. holdMaxMs covers the 60 min raid timer.
+    holdOnRaidDefeat: true,
+    holdReloadMs: 2 * 60 * 1000,
+    holdMaxMs: 65 * 60 * 1000,
+    // Server help-request cooldown: 5 min per target.
+    holdSupportEveryMs: 5 * 60 * 1000,
+    holdRebuildWaitMs: 20000,
+    // A run ending with no outcome (turn guard, cycle cap) doesn't reload, so
+    // the main loop would never re-enter it. Re-arm, bounded per battle.
     resumeOnStall: true,
     resumeDelayMs: 4000,
     maxResumesPerBattle: 30,
-    // Consecutive request failures that retire a battle instead of re-arming it.
-    // Without this, a battle that is already over gets re-entered every
-    // resumeDelayMs and every rejected request pops the client's error dialog.
+    // Consecutive failures that retire a battle; otherwise a finished battle is
+    // re-entered forever and each rejected request pops an error dialog.
     maxErrorsPerBattle: 3,
-    // On-screen panel: party, every ability slot, and a log of each action.
     overlay: true,
     overlayLogLines: 80,
-    // Party block on the panel (every member and slot). Hidden for now; the
-    // console still gets it from khAbility.party().
-    overlayParty: false,
-    // Script mode: hard cap on lines run in one battle, pauses included.
-    maxScriptSteps: 1000
+    overlayParty: true,
+    // Script mode: max lines per battle, pauses included.
+    maxScriptSteps: 1000,
+    // Team heal, Auto only (scripts use `stamp` / `item`). Once per turn, when
+    // field HP (sum hp / sum max_hp, slots 0-4, fallen = 0) <
+    // emergencyHealRatio: send a stamp, then a Super Potion (cure-medic, heals
+    // all). Recorded: /stamp answers cure_item_status ("Cure Medic earned!").
+    // Every raid participant sees the stamp, hence the per-battle cap. Sent
+    // negated (no_update_history), as the client's first stamp page does.
+    emergencyHeal: true,
+    emergencyHealRatio: 0.5,
+    healStampId: 99,
+    maxHealStampsPerBattle: 1
   };
 
-  // Auto mode priority, verbatim from kh.Ability's table in the game bundle.
-  // Reload abilities rank BELOW every colour and score by slot (getIndex() + 1).
+  // Verbatim from kh.Ability's table. Reload abilities rank below every colour,
+  // scored by slot.
   const AUTO_PRIORITY_COLOR =
     { blue: 1500, green: 1400, yellow: 1300, red: 1200, black: 1100, white: 1000 };
   const RELOAD_ABILITY_PRIORITY = { 1: 540, 2: 530, 3: 520, 4: 510 };
@@ -71,22 +83,19 @@
     520: 'cooldown_reduction', 510: 'cooldown_reduction'
   };
   const POSITION_PRIORITY = [0, 1, 2, 3, 4, 5, 6];
-  // status.party_members carries the whole party, 7 entries: the soul/job + 4
-  // kamihime on the field (0-4) and the 2 reserves (5-6), reserves with hp and 0-cooldown
-  // ability_turns like anyone else (captured /start). Nothing in the payload
-  // marks who is on the field, so slot order does: a reserve that comes in takes
-  // the fallen member's slot. Casting or targeting 5-6 is a sub's skill.
+  // party_members has 7 entries: Soul + 4 on the field (0-4), 2 reserves (5-6).
+  // Nothing marks who is on the field; a reserve coming in takes the fallen
+  // member's slot. Casting or targeting 5-6 is a sub's skill.
   const FIELD_SLOTS = 5;
   const onField = (pos) => Number(pos) < FIELD_SLOTS;
   const DEFEAT_COMMANDS = ['lose', 'defeat', 'failed', 'game_over', 'party_wipe'];
 
-  // Buttons that advance a finished battle, recorded live: btn_next is the one
-  // the battle-end screen uses. This is an ALLOW LIST and stays one -- pressing
-  // any btn_* instead hit btn_attack, spammed btn_stamp at the other players and
-  // then held down btn_retry, which is "challenge again" and re-runs the quest.
+  // Allow list, recorded live (btn_next ends a battle). Pressing any btn_* once
+  // hit btn_attack, spammed btn_stamp at other players and held btn_retry
+  // (re-runs the quest).
   const ADVANCE_BUTTONS =
     ['btn_next', 'btn_ok', 'btn_decide', 'btn_yes', 'btn_blue', 'btn_result'];
-  // Second gate, in case one of those names ever doubles as something else.
+  // Second gate, in case an allowed name doubles as something else.
   const NEVER_PRESS =
     /cancel|black|close|back|return|dismiss|delete|retire|withdrawal|restart|quit|exit|skip|tweet|share|menu|option|help|setting|retry|again|repeat|attack|stamp|chat|sound|coin|log$|node|burst|summon|auto|speed|order|target|reload|rescue|request|shop|gacha|friend/i;
 
@@ -106,8 +115,6 @@
   const self = window.__kamihimeAbilityPriority;
 
   const hasGame = () => typeof cc !== 'undefined' && typeof kh !== 'undefined';
-  // Battle scenes expose getBattleId(); mypage, the quest lists and the reward
-  // screens do not.
   const activeScene = () => {
     if (!hasGame()) return null;
     const scene = cc.director.getRunningScene();
@@ -115,45 +122,110 @@
   };
   const unwrap = (response) => response?.body || response;
 
-  // Scene identity. sceneManager.reloadScene() calls scene.renew(), which does
-  // `new this.constructor(...)`, so __instanceId changes on every reload. The
-  // battle id does NOT change, so it cannot be used to detect a reload.
+  // __instanceId changes on every reload (renew() rebuilds the scene); the
+  // battle id does not.
   const sceneToken = () => activeScene()?.__instanceId ?? null;
 
-  // battleWorld is a DI singleton (kh.di.battleSingletonDependencyList), so the
-  // instance survives a reload and is re-initialised in place. isReloaded() is
-  // set by reloadBattle() and cleared by _resetReload() as the last step of scene
-  // init, making it an exact "rebuild in progress" flag.
+  // DI singleton, survives a reload. isReloaded() is set by reloadBattle() and
+  // cleared as the last step of scene init: an exact "rebuilding" flag.
   const battleWorld = () => kh.createInstance('battleWorld');
   const isRebuilding = () => {
     try { return battleWorld().isReloaded() === true; } catch (_) { return false; }
   };
 
-  // A scene that merely exists is not a battle we can act in: mid-rebuild, or a
-  // battle whose UI has not been built yet (the opening scenario of a story
-  // episode), and every request would be premature. characterAbilityList is the
-  // client's own readiness signal.
+  // The result screen (q_003_1) keeps the battle's getBattleId(), the #!battle
+  // hash and battleWorld.characterAbilityList; only the router fragment moves.
+  // A hold that missed it kept POSTing /start on a claimed battle (500).
+  const onResultRoute = () => {
+    try {
+      return /^quest\/q_003/.test(String(kh.createInstance('router').getCurrentFragment?.() || ''));
+    } catch (_) { return false; }
+  };
+
+  // Not engageable mid-rebuild or before the battle UI exists (story opening
+  // scenario). characterAbilityList is the client's readiness signal.
   const engageable = (scene) => {
     if (!scene || isRebuilding()) return false;
     if (!Number.isFinite(Number(scene.getBattleId?.()))) return false;
     try { return !!battleWorld().characterAbilityList; } catch (_) { return false; }
   };
 
-  // Same sequence KHRaidReloadButton._onReload fires.
+  // Same sequence as KHRaidReloadButton._onReload.
   const doReload = () => {
     try { kh.createInstance('scenarioPlayer').clearScenarioQueue(); } catch (_) {}
     try { kh.createInstance('pubsubBattle').removeAllEventListeners(); } catch (_) {}
     battleWorld().reloadBattle(false);
   };
 
-  // Party view. Positions and slots are shown 1-based, as they read on screen
-  // (P1 S2); the API and the rest of this file are 0-based (pos 0, slot 1).
+  // Shown 1-based (P1 S2); the API and this file are 0-based.
   const colorName = (raw) => (typeof raw === 'number'
     ? COLOR_NAMES[raw] || String(raw)
     : String(raw || '').toLowerCase() || '-');
 
-  // "[Deep Diving Beauty] Adele" -> "Adele", "Amon[Heavenly Awakening]" -> "Amon".
   const shortName = (name) => String(name ?? '?').replace(/\[[^\]]*\]/g, '').trim() || '?';
+
+  const shortNumber = (n) => {
+    const trim = (x, digits) => String(Number(x.toFixed(digits)));
+    if (n >= 999950) return `${trim(n / 1e6, 2)}m`;
+    if (n >= 1000) return `${trim(n / 1e3, 1)}k`;
+    return String(Math.round(n));
+  };
+  // Damage dealt to enemies in one response: every scenario step's `damage`
+  // (ability, summon, procs). Damage taken is excluded.
+  const dmgText = (body) => {
+    let total = 0;
+    let hits = 0;
+    (Array.isArray(body?.scenario) ? body.scenario : []).forEach((step) => {
+      if (!Array.isArray(step?.damage)) return;
+      step.damage.flat(2).forEach((hit) => {
+        const value = Number(hit?.value);
+        if (hit?.to !== 'enemy' || hit.miss || !Number.isFinite(value)) return;
+        total += value;
+        hits += 1;
+      });
+    });
+    return hits ? `  dmg ${shortNumber(total)}` : '';
+  };
+  // The Soul is the summoner: Soul down = summons locked.
+  const soulDown = (state) => (state?.status?.party_members || [])
+    .some((member) => member.is_job && Number(member.hp) <= 0);
+
+  // Field HP ratio, slots 0-4; the fallen count their max_hp. null without a
+  // party.
+  const fieldMembers = (state) => (state?.status?.party_members || [])
+    .filter((member, pos) => member && onField(pos));
+  const teamHpRatio = (state) => {
+    const field = fieldMembers(state);
+    const max = field.reduce((sum, member) => sum + Number(member.max_hp || 0), 0);
+    if (!max) return null;
+    return field.reduce((sum, member) => sum + Math.max(0, Number(member.hp || 0)), 0) / max;
+  };
+  // As KHCurePopup._hasHealable: a Super Potion never revives.
+  const hasHealable = (state) => fieldMembers(state).some((member) =>
+    Number(member.hp) > 0 && Number(member.hp) !== Number(member.max_hp));
+  // status.cure_items (in /start and action responses): [{ id, name, count,
+  // range: 'one'|'all', physical_name }].
+  const CURE_ALL = 'cure-medic';
+  const healTrack = { battleId: null, turn: undefined, stamps: 0 };
+  // Script item codes -> postUseItem names (KHCurePopup.EXCHANGE_ITEM_NAME).
+  // Potion takes chara_pos = tapped card index = field slot 0-4.
+  const ITEM_BY_CODE = {
+    sp: { name: 'cure-medic', label: 'Super Potion', single: false },
+    hp: { name: 'cure-bottle', label: 'Potion', single: true },
+    el: { name: 'elixir', label: 'Elixir', single: false }
+  };
+  const itemCode = (name) => Object.keys(ITEM_BY_CODE).find((code) => ITEM_BY_CODE[code].name === name);
+  // Fold a stamp's earned items in, so a following `item` line sees them.
+  const withCureItems = (state, body) => {
+    const items = body?.cure_item_status?.cure_items;
+    return Array.isArray(items) && state ? { ...state, status: { ...state.status, cure_items: items } } : state;
+  };
+  const cureText = (items) => (Array.isArray(items)
+    ? items.filter((item) => itemCode(item?.physical_name))
+      .map((item) => `${itemCode(item.physical_name)} x${item.count}`).join(', ')
+    : '');
+  const cureCount = (state, physicalName) => Number((state?.status?.cure_items || [])
+    .find((item) => item?.physical_name === physicalName)?.count ?? 0);
 
   const abilityDataFor = (state, pos, slot) => {
     const fromState = state?.ability?.[pos]?.[slot];
@@ -190,25 +262,33 @@
     return ability.cooldown === 0 ? 'ready' : `cd ${ability.cooldown}`;
   };
 
+  // Slot marks, S1..S4: ✓ ready, number = turns left, ban, đk = condition
+  // unmet.
+  const slotMark = (ability) => (ability.banned ? 'ban' : ability.unmet ? 'đk'
+    : ability.cooldown === 0 ? '✓' : String(ability.cooldown));
   const partyText = (state) => {
+    const party = describeParty(state);
     const out = [`turn ${state?.turn?.number ?? '?'}`];
-    describeParty(state).forEach((member) => {
-      const dead = Number(member.hp) <= 0 ? '  DEAD' : '';
-      out.push(`P${member.pos + 1} ${member.name ?? '?'}${member.isJob ? ' (job)' : ''}`
-        + `  HP ${member.hp}/${member.maxHp}  BU ${member.burst ?? '-'}${dead}`);
-      member.abilities.forEach((ability) => out.push(
-        `  S${ability.slot + 1} ${ability.name ?? '?'} [${ability.color}] ${slotStatus(ability)}`
-        + (ability.targetType ? ` -> ${ability.targetType}` : '')));
+    party.filter((member) => onField(member.pos)).forEach((member) => {
+      const name = `${shortName(member.name)}${member.isJob ? ' (Soul)' : ''}`.padEnd(16);
+      const head = `P${member.pos + 1} ${name}`;
+      if (Number(member.hp) <= 0) { out.push(`${head} CHẾT`); return; }
+      out.push(`${head} ${String(member.hp).padStart(6)} BU ${String(member.burst ?? '-').padStart(3)}`
+        + ` | ${member.abilities.map(slotMark).join(' ')}`);
     });
     const summons = state?.status?.summon_turns || [];
-    if (summons.length) {
-      out.push(`Summon ${summons.map((turns, index) =>
-        `U${index + 1}:${Number(turns) === 0 ? 'ready' : `cd ${turns}`}`).join('  ')}`);
+    if (soulDown(state)) out.push('Summon: Soul đã chết, không summon được');
+    else if (summons.length) {
+      out.push(`Summon | ${summons.map((turns) => (Number(turns) === 0 ? '✓' : String(turns))).join(' ')}`);
+    }
+    const bench = party.filter((member) => !onField(member.pos));
+    if (bench.length) {
+      out.push(`Dự bị: ${bench.map((member) => `P${member.pos + 1} ${shortName(member.name)}`
+        + (Number(member.hp) <= 0 ? ' (chết)' : '')).join(', ')}`);
     }
     return out.join('\n');
   };
 
-  // Flat rows for console.table: one per ability slot.
   const partyRows = (state) => describeParty(state).flatMap((member) =>
     member.abilities.map((ability) => ({
       P: member.pos + 1, S: ability.slot + 1,
@@ -217,40 +297,50 @@
       target: ability.targetType
     })));
 
-  // Panel state, kept across page loads. Storage can throw (private window,
-  // blocked site data), so every access is wrapped.
+  // Storage can throw (private window, blocked site data).
   const store = {
     get(key, fallback) {
       try { return localStorage.getItem(key) ?? fallback; } catch (_) { return fallback; }
     },
-    set(key, value) { try { localStorage.setItem(key, value); } catch (_) {} }
+    set(key, value) { try { localStorage.setItem(key, value); } catch (_) {} },
+    del(key) { try { localStorage.removeItem(key); } catch (_) {} }
   };
 
-  // auto = colour priority (the original behaviour), script = the panel's script
-  // line by line, off = hands off, the battle is played by hand.
+  // auto = colour priority, script = panel script line by line, off = by hand.
   const MODES = ['auto', 'script', 'off'];
-  // pointer is the index of the next script line; a battle that ends in a win or
-  // a loss sends it back to the top, a Stop or a hand-finished battle keeps its
-  // place. While a run waits on a line,
-  // paused is {index, message} and waiter resolves the wait ('resume' | 'stop').
+  // pointer: next script line; reset to 0 by a win or loss, kept by Stop.
+  // paused: {index, message} while waiting; waiter resolves 'resume' | 'stop'.
+  // handedOff: battle given to Auto by a fallback, kept in Auto on re-entry.
+  // gen: bumped by Từ đầu to retire the run in flight.
   const control = {
     mode: MODES.includes(store.get('khAbility.mode')) ? store.get('khAbility.mode') : 'auto',
     text: store.get('khAbility.script', ''),
-    pointer: 0, active: false, paused: null, waiter: null, stopRequested: false
+    pointer: 0, active: false, paused: null, waiter: null, stopRequested: false,
+    battleId: null, handedOff: null, gen: 0, restart: false
   };
+  // The hoster reads this: in Off it waits for a hand-played battle.
+  self.mode = control.mode;
 
-  // Script format, one action per line, numbered 1-based as on the panel:
+  // Script format, one action per line, 1-based:
   //   P2 S1         ability: character 2, slot 1
-  //   P3 S2 > P1    ability that targets an ally (heal, revive, single buff)
-  //   U5            summon slot 5
-  //   U             any summon that is ready (last slot first, as auto does)
-  //   attack        normal attack, ends the turn (burst as CONFIG.forceBurst)
+  //   P3 S2 > P1    ability on an ally (heal, revive, buff)
+  //   U5 / U        summon slot 5 / any ready summon (last slot first)
+  //   attack        ends the turn (burst per CONFIG.forceBurst)
   //   attack burst  /  attack noburst
-  //   end auto      script done, auto mode plays the rest of the battle
-  //   end attack    script done, attack every turn until the battle ends
-  // `#` starts a comment. Without an `end`, running out of lines pauses the run.
-  // Summon lines never pause: the supporter's eidolon changes from run to run,
-  // and with it the cooldown of its slot, so a U line that can't go is skipped.
+  //   stamp 99      send stamp 99; in a raid it can earn a Super Potion
+  //   item sp       Super Potion (whole field)
+  //   item el       Elixir
+  //   item hp > P3  Potion on one character
+  //   end auto      Auto plays the rest
+  //   end attack    attack every turn until the end
+  //   fallback none|continue|auto
+  //                 on a death or swap: pause (default), carry on, or Auto
+  //   party P2 5375 P3 5362 ...
+  //                 party_members ids per position, checked at battle start;
+  //                 a mismatch triggers the fallback. P1 (Soul) unchecked.
+  // `#` comments. No `end`: running out of lines pauses.
+  // Never paused, skipped instead: U lines (the supporter's eidolon varies),
+  // stamps, and items with none left or nobody to heal.
   const parseLine = (raw) => {
     const text = String(raw).replace(/#.*/, '').trim();
     if (!text) return null;
@@ -266,29 +356,84 @@
       if (m[1] == null) return { kind: 'summon', pos: null };
       return Number(m[1]) < 1 ? bad : { kind: 'summon', pos: Number(m[1]) - 1 };
     }
+    m = /^stamp\s+(\d+)$/i.exec(text);
+    if (m) return Number(m[1]) < 1 ? bad : { kind: 'stamp', id: Number(m[1]) };
+    m = /^item\s+([a-z]+)(?:\s*>\s*p(\d+))?$/i.exec(text);
+    if (m) {
+      const code = m[1].toLowerCase();
+      const item = ITEM_BY_CODE[code];
+      if (!item) return { ...bad, message: `item là sp, hp hoặc el: "${text}"` };
+      const target = m[2] == null ? null : Number(m[2]) - 1;
+      if (target != null && target < 0) return { ...bad, message: `đánh số từ 1: "${text}"` };
+      if (item.single && target == null) return { ...bad, message: `item ${code} cần mục tiêu, vd "item ${code} > P2"` };
+      if (!item.single && target != null) return { ...bad, message: `item ${code} dùng cho cả team, bỏ "> P${target + 1}"` };
+      return { kind: 'item', code, target };
+    }
     m = /^attack(?:\s+(burst|noburst))?$/i.exec(text);
     if (m) return { kind: 'attack', burst: m[1] ? m[1].toLowerCase() === 'burst' : null };
     m = /^end\s+(auto|attack)$/i.exec(text);
     if (m) return { kind: 'end', then: m[1].toLowerCase() };
+    m = /^fallback\s+(none|continue|auto)$/i.exec(text);
+    if (m) return { kind: 'fallback', value: m[1].toLowerCase() };
+    if (/^party(?:\s|$)/i.test(text)) {
+      const pairs = text.slice(5).trim();
+      if (!/^(?:p\d+\s+\d+\s*)+$/i.test(pairs)) return { ...bad, message: `party cần dạng "P2 <id> P3 <id>": "${text}"` };
+      const members = [...pairs.matchAll(/p(\d+)\s+(\d+)/gi)]
+        .map(([, pos, id]) => ({ pos: Number(pos) - 1, id: Number(id) }));
+      if (members.some((member) => member.pos < 0)) return { ...bad, message: `đánh số từ 1: "${text}"` };
+      return { kind: 'party', members };
+    }
     return bad;
   };
+  const SETTING_KINDS = ['fallback', 'party'];
 
   const scriptLines = () => control.text.split(/\r?\n/);
   const firstScriptError = () => {
     const lines = scriptLines();
+    const declaredAt = {};
     for (let i = 0; i < lines.length; i += 1) {
       const cmd = parseLine(lines[i]);
       if (cmd?.kind === 'error') return { index: i, message: cmd.message };
+      if (SETTING_KINDS.includes(cmd?.kind)) {
+        if (declaredAt[cmd.kind] != null) {
+          return { index: i, message: `${cmd.kind} đã khai báo ở L${declaredAt[cmd.kind] + 1}` };
+        }
+        declaredAt[cmd.kind] = i;
+      }
     }
     return null;
   };
-  // Next runnable line at or after the pointer; null past the last one. Parsed
-  // on every call, so edits made while paused take effect on Resume.
+  // Re-read each time, so an edit made while paused applies. A boss script runs
+  // unattended: no fallback line means auto, not a pause.
+  const scriptFallback = () =>
+    scriptLines().map(parseLine).find((cmd) => cmd?.kind === 'fallback')?.value
+      || (bossLink.bound ? 'auto' : 'none');
+  // P1 is the player's Soul, the same every run.
+  const partyMismatch = (state) => {
+    const wanted = scriptLines().map(parseLine).find((cmd) => cmd?.kind === 'party')?.members || [];
+    const members = state?.status?.party_members || [];
+    return wanted.filter(({ pos }) => pos > 0).flatMap(({ pos, id }) => {
+      const member = members[pos];
+      if (!member) return [`P${pos + 1} trống, script cần ${id}`];
+      return Number(member.id) === id ? []
+        : [`P${pos + 1} ${shortName(member.name)} (${member.id}) khác script (${id})`];
+    });
+  };
+  // A party check only means something before the first action; after it a swap
+  // is the battle's doing.
+  const scriptStarted = () => scriptLines().slice(0, control.pointer).some((line) => {
+    const cmd = parseLine(line);
+    return cmd && cmd.kind !== 'error' && !SETTING_KINDS.includes(cmd.kind);
+  });
+  // Re-parsed every call, so edits made while paused apply on Resume.
   const nextStep = () => {
     const lines = scriptLines();
     for (let i = control.pointer; i < lines.length; i += 1) {
       const cmd = parseLine(lines[i]);
-      if (cmd) { control.pointer = i; return { index: i, cmd, raw: lines[i].trim() }; }
+      if (cmd && !SETTING_KINDS.includes(cmd.kind)) {
+        control.pointer = i;
+        return { index: i, cmd, raw: lines[i].trim() };
+      }
     }
     control.pointer = lines.length;
     return null;
@@ -312,15 +457,13 @@
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   };
 
-  // Recorder state; the recorder itself sits next to the main loop. Declared
-  // here because the panel draws it. lines is the script being written, turn
-  // the T number of its next `# === T<n> ===` header.
+  // Declared here because the panel draws it; the recorder is further down.
   const RECORDINGS_KEY = 'khAbility.recordings';
   const rec = {
     armed: false, battleId: null, header: null, stage: null, roster: [], lines: [],
-    actions: 0, turn: 1, turnOpen: false, prevMode: null, flash: null
+    actions: 0, turn: 1, turnOpen: false, prevMode: null, flash: null, notes: [], missing: 0
   };
-  // Saved recordings, { id: { name, recordedAt, endedBy, text } }.
+  // { id: { name, recordedAt, endedBy, text } }.
   const loadRecordings = () => {
     try { return JSON.parse(store.get(RECORDINGS_KEY, '{}')) || {}; } catch (_) { return {}; }
   };
@@ -328,7 +471,25 @@
     try { localStorage.setItem(RECORDINGS_KEY, JSON.stringify(all)); return true; } catch (_) { return false; }
   };
 
-  // Panel over the canvas. textContent only: names come from the server.
+  // Last saved script run on each boss: { 'Name Lv120': { recId, at } }.
+  const BOSS_SCRIPTS_KEY = 'khAbility.bossScripts';
+  const loadBossScripts = () => {
+    try { return JSON.parse(store.get(BOSS_SCRIPTS_KEY, '{}')) || {}; } catch (_) { return {}; }
+  };
+  const saveBossScripts = (all) => store.set(BOSS_SCRIPTS_KEY, JSON.stringify(all));
+  // Name + level: one boss has a level per difficulty.
+  const bossKeyOf = (state) => {
+    const boss = state?.enemy?.[0];
+    return boss?.name ? `${boss.name} Lv${boss.level ?? '?'}` : null;
+  };
+  // key/recName: the boss on screen, for the panel. bound: { battleId, prevMode }
+  // while a battle runs on its boss's script; prevMode is restored after it.
+  const bossLink = { key: null, recName: null, bound: null };
+
+  // Filled by the quest loop section, which runs after the panel is built.
+  const loopHooks = { mount: null, running: () => false };
+
+  // textContent only: names come from the server.
   const overlay = (() => {
     let root = null;
     let ui = null;
@@ -339,15 +500,15 @@
       root = el('div', 'position:fixed;top:8px;right:8px;z-index:2147483647;width:400px;'
         + 'max-height:92vh;display:flex;flex-direction:column;background:rgba(0,0,0,.88);'
         + 'color:#ddd;font:11px/1.35 Consolas,monospace;border:1px solid #555;border-radius:4px;');
-      // Keys typed into the panel must not reach the game's keyboard handlers.
+      // Keep panel keystrokes away from the game.
       ['keydown', 'keyup', 'keypress'].forEach((type) =>
         root.addEventListener(type, (event) => event.stopPropagation()));
 
       const head = el('div', 'display:flex;gap:4px;align-items:center;padding:3px 6px;'
         + 'background:#222;user-select:none;cursor:move;touch-action:none;');
       head.title = 'Kéo để di chuyển, double-click để về góc phải';
-      // Drag by the header (its buttons still click). Pointer capture keeps the
-      // moves coming to the header even when the cursor outruns it over the canvas.
+      // Drag by the header. Pointer capture keeps moves coming when the cursor
+      // outruns it.
       head.addEventListener('pointerdown', (event) => {
         if (event.button !== 0 || event.target.closest('button')) return;
         event.preventDefault();
@@ -414,9 +575,7 @@
         editor.value = await picked.text();
         editor.oninput();
         file.value = '';
-        // Also kept in the recordings list, so it can be loaded again after the
-        // editor is overwritten. Re-importing a file of the same name replaces
-        // its entry instead of piling up copies.
+        // Also saved to the list; re-importing the same name replaces it.
         const name = picked.name.replace(/\.txt$/i, '');
         const all = loadRecordings();
         const id = Object.keys(all).find((key) => all[key].name === name) || String(Date.now());
@@ -428,19 +587,26 @@
       const importButton = el('button', BUTTON, 'Import');
       importButton.onclick = () => file.click();
       const exportButton = el('button', BUTTON, 'Export');
-      exportButton.onclick = () => download(control.text, 'kamihime-script.txt');
+      // Exported file always opens with `fallback auto`; any other fallback line is dropped.
+      exportButton.onclick = () => download(['fallback auto', ...scriptLines()
+        .filter((line) => parseLine(line)?.kind !== 'fallback')].join('\n'), 'kamihime-script.txt');
 
-      // Saved recordings: Load puts one in the editor, Xóa forgets it.
       const recPick = el('select', `${FIELD}flex:1;min-width:0;`);
       const loadButton = el('button', BUTTON, 'Load');
       loadButton.onclick = () => {
         const picked = loadRecordings()[recPick.value];
         if (!picked) return;
+        if (control.active && !control.paused) {
+          status.text = 'đang chạy, bấm Stop trước khi Load';
+          status.error = true;
+          refresh();
+          return;
+        }
         if (editor.value.trim() && editor.value !== picked.text
           && !window.confirm(`Thay script đang có bằng "${picked.name}"?`)) return;
         editor.value = picked.text;
         editor.oninput();
-        if (!control.active) control.pointer = 0;
+        control.pointer = 0;
         logLine(`load ${picked.name}`);
         refresh();
       };
@@ -462,7 +628,7 @@
       const resumeButton = el('button', BUTTON, 'Resume');
       resumeButton.onclick = () => scriptRun(Math.max(0, (Number(lineInput.value) || 1) - 1));
       const restartButton = el('button', BUTTON, 'Từ đầu');
-      restartButton.onclick = () => scriptRun(0);
+      restartButton.onclick = () => scriptRestart();
       const stopButton = el('button', BUTTON, 'Stop');
       stopButton.onclick = () => scriptStop();
       const controls = el('div', 'display:flex;gap:4px;align-items:center;flex-wrap:wrap;');
@@ -472,15 +638,55 @@
       const statusEl = el('div', 'min-height:15px;white-space:pre-wrap;');
       scriptBox.append(editor, controls, recRow, statusEl);
 
+      const bossText = el('span', 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;'
+        + 'white-space:nowrap;');
+      const forgetButton = el('button', BUTTON, 'Quên');
+      forgetButton.onclick = () => {
+        const all = loadBossScripts();
+        if (!bossLink.key || !all[bossLink.key]) return;
+        delete all[bossLink.key];
+        saveBossScripts(all);
+        bossLink.recName = null;
+        logLine(`quên script của ${bossLink.key}`);
+        refresh();
+      };
+      const bossRow = el('div', 'display:none;gap:4px;align-items:center;padding:3px 6px;'
+        + 'border-bottom:1px solid #444;');
+      bossRow.append(bossText, forgetButton);
+
       const pre = 'margin:0;padding:4px 6px;white-space:pre-wrap;overflow:auto;';
       const partyEl = el('pre', `${pre}border-bottom:1px solid #444;max-height:35vh;`
         + (CONFIG.overlayParty ? '' : 'display:none;'));
       const logEl = el('pre', `${pre}flex:1;min-height:60px;max-height:25vh;color:#9cf;`);
       logEl.textContent = lines.join('\n');
-      body.append(scriptBox, partyEl, logEl);
+
+      // Tabs: Ability and Quest loop; the dot is the loop's status.
+      const abilityPane = el('div', 'display:flex;flex-direction:column;min-height:0;');
+      abilityPane.append(bossRow, scriptBox, partyEl, logEl);
+      const loopPane = el('div', 'display:flex;flex-direction:column;min-height:0;');
+      const tabRow = el('div', 'display:flex;gap:4px;padding:3px 6px;border-bottom:1px solid #444;');
+      const tabButtons = {
+        ability: el('button', BUTTON, 'Ability'),
+        loop: el('button', `${BUTTON}display:flex;gap:5px;align-items:center;`)
+      };
+      const loopDot = el('span', 'width:7px;height:7px;border-radius:50%;background:#555;');
+      tabButtons.loop.append(loopDot, el('span', '', 'Quest loop'));
+      Object.entries(tabButtons).forEach(([tab, button]) => {
+        button.onclick = () => {
+          store.set(TAB_KEY, tab);
+          refresh();
+        };
+        tabRow.append(button);
+      });
+      body.append(tabRow, abilityPane, loopPane);
       root.append(head, body);
       document.body.appendChild(root);
-      ui = { head, recButton, modeButtons, scriptBox, editor, lineInput, recPick, statusEl, partyEl, logEl };
+      ui = {
+        head, recButton, modeButtons, scriptBox, editor, lineInput, recPick, statusEl, partyEl, logEl,
+        bossRow, bossText, forgetButton,
+        tabButtons, abilityPane, loopPane, loopDot
+      };
+      loopHooks.mount?.(loopPane, loopDot);
       fillRecordings();
       const saved = (() => {
         try { return JSON.parse(store.get(PANEL_POS_KEY, 'null')); } catch (_) { return null; }
@@ -488,9 +694,9 @@
       if (Number.isFinite(saved?.left) && Number.isFinite(saved?.top)) place(saved.left, saved.top);
     };
 
-    // Panel position, kept across page loads. Clamped so the header always
-    // stays on screen; the default is the top-right corner (CSS right:8px).
+    // Kept across loads, clamped so the header stays on screen.
     const PANEL_POS_KEY = 'khAbility.panelPos';
+    const TAB_KEY = 'khAbility.tab';
     const place = (left, top) => {
       if (!root || !ui) return;
       const x = Math.min(Math.max(0, left), Math.max(0, window.innerWidth - root.offsetWidth));
@@ -509,14 +715,12 @@
       Object.assign(root.style, { left: 'auto', top: '8px', right: '8px' });
       try { localStorage.removeItem(PANEL_POS_KEY); } catch (_) {}
     };
-    // A smaller window must not strand the panel off screen.
     window.addEventListener('resize', () => {
       if (root && root.style.right === 'auto') {
         place(parseFloat(root.style.left), parseFloat(root.style.top));
       }
     });
 
-    // Newest first; `select` picks one by id (a fresh save).
     function fillRecordings(select) {
       if (!ui) return;
       const keep = select ?? ui.recPick.value;
@@ -547,7 +751,16 @@
       ui.recButton.title = rec.armed
         ? 'Đang ghi trận này. Bấm để dừng và lưu (thắng thì tự lưu).'
         : 'Ghi trận tiếp theo đánh tay thành script.';
+      const tab = store.get(TAB_KEY) === 'loop' ? 'loop' : 'ability';
+      Object.entries(ui.tabButtons).forEach(([name, button]) => {
+        button.style.background = name === tab ? '#2a6' : '#444';
+      });
+      ui.abilityPane.style.display = tab === 'ability' ? 'flex' : 'none';
+      ui.loopPane.style.display = tab === 'loop' ? 'flex' : 'none';
       ui.scriptBox.style.display = control.mode === 'script' ? 'flex' : 'none';
+      ui.bossRow.style.display = bossLink.key ? 'flex' : 'none';
+      ui.bossText.textContent = `${bossLink.key} → ${bossLink.recName ?? 'chưa có script'}`;
+      ui.forgetButton.style.display = bossLink.recName != null ? '' : 'none';
       if (document.activeElement !== ui.lineInput) ui.lineInput.value = String(control.pointer + 1);
       ui.statusEl.textContent = status.text;
       ui.statusEl.style.color = status.error ? '#f77' : '#9f9';
@@ -559,7 +772,6 @@
       return true;
     };
 
-    // Put the cursor on a script line, so a pause lands on the thing to fix.
     const selectLine = (index) => {
       if (!ensure()) return;
       const all = ui.editor.value.split('\n');
@@ -571,12 +783,19 @@
 
     return {
       ensure, refresh, selectLine, recordings: fillRecordings,
+      editorText(text) { if (ui) ui.editor.value = text; },
+      // For a panel built before the quest loop section registered its mount.
+      mountLoop() { if (ui) loopHooks.mount?.(ui.loopPane, ui.loopDot); },
       status(text, error = false) {
         status.text = text;
         status.error = error;
         if (ensure()) refresh();
       },
       party(text) { if (CONFIG.overlayParty && ensure()) ui.partyEl.textContent = text; },
+      clearLog() {
+        lines.length = 0;
+        if (ui) ui.logEl.textContent = '';
+      },
       log(text) {
         lines.push(text);
         if (lines.length > CONFIG.overlayLogLines) lines.shift();
@@ -599,13 +818,31 @@
     if (waiter) waiter(how);
   };
 
-  // A run in flight sees the change through stale() and aborts; clearing the
-  // scene token lets the main loop re-enter the battle under the new mode.
-  // `persist: false` is the recorder's temporary Off, which must not outlive it.
+  // A run in flight aborts via stale(); clearing the token re-enters the battle
+  // in the new mode. persist:false is the recorder's temporary Off.
   const setMode = (mode, { persist = true } = {}) => {
+    // The quest loop fights in Auto only; Stop it to change mode.
+    if (mode !== 'auto' && loopHooks.running()) {
+      logLine(`quest loop đang chạy (chỉ Auto): Stop loop trước khi chọn ${mode}`);
+      return;
+    }
+    // Picking a mode by hand ends a recording, or the bot's own requests would
+    // be recorded as taps.
+    if (persist && rec.armed) {
+      stopRecording('stopped');
+      self.lastSceneToken = null;
+    }
+    // A mode picked by hand stays after a boss script's battle.
+    if (persist && bossLink.bound) {
+      bossLink.bound.prevMode = null;
+      store.set('khAbility.mode', mode);
+    }
     if (control.mode === mode) return;
     control.mode = mode;
+    self.mode = mode;
     if (persist) store.set('khAbility.mode', mode);
+    control.handedOff = null;
+    control.restart = false;
     if (control.waiter) release('stop');
     self.lastSceneToken = null;
     if (mode === 'off') self.status = 'off';
@@ -613,8 +850,7 @@
     logLine(`mode -> ${mode}`);
   };
 
-  // Resume from a line and restart share this: a paused run continues in place,
-  // anything else re-enters the current battle on the next poll.
+  // A paused run continues in place; anything else re-enters on the next poll.
   const scriptRun = (index) => {
     if (control.mode !== 'script') return;
     const bad = firstScriptError();
@@ -629,9 +865,31 @@
     }
     control.pointer = index;
     control.stopRequested = false;
+    control.handedOff = null;
     overlay.status(`▶ từ L${index + 1}`);
     if (control.waiter) release('resume');
     else self.lastSceneToken = null;
+  };
+
+  // Từ đầu: drop whatever the run is doing (sending, paused, handed to Auto)
+  // and re-enter on L1 with an empty log and the party check.
+  const scriptRestart = () => {
+    if (control.mode !== 'script') return;
+    const bad = firstScriptError();
+    if (bad) {
+      overlay.status(`✗ L${bad.index + 1}: ${bad.message}`, true);
+      overlay.selectLine(bad.index);
+      return;
+    }
+    control.gen += 1;
+    control.restart = true;
+    control.pointer = 0;
+    control.handedOff = null;
+    control.stopRequested = false;
+    overlay.clearLog();
+    overlay.status('▶ từ L1');
+    if (control.waiter) release('stale');
+    self.lastSceneToken = null;
   };
 
   const scriptStop = () => {
@@ -645,7 +903,6 @@
     try { return JSON.stringify(error?.body ?? error).slice(0, 200); } catch (_) { return String(error); }
   };
 
-  // Party snapshot on demand: khAbility.party() from the console.
   const showParty = async () => {
     const scene = activeScene();
     if (!scene) return { skipped: 'no-scene' };
@@ -655,8 +912,8 @@
     return describeParty(state);
   };
 
-  // A scene carries every popup it can ever show, built and hidden, so only a
-  // widget whose whole ancestor chain is visible is really on screen.
+  // Scenes keep every popup built and hidden: visible only if the whole
+  // ancestor chain is.
   const visibleChain = (node) => {
     for (let n = node; n; n = n.getParent?.()) {
       if (n.isVisible && !n.isVisible()) return false;
@@ -664,8 +921,8 @@
     return true;
   };
 
-  // extractCurrentTouchEvent is the game's own helper; the callback/selector
-  // fallbacks cover buttons that leave _touchEventCallback null.
+  // extractCurrentTouchEvent is the game's helper; the fallbacks cover buttons
+  // with a null _touchEventCallback.
   const pressWidget = (widget) => {
     if (!widget) return false;
     try { widget.extractCurrentTouchEvent().emulateTouchEnded(); return true; } catch (_) {}
@@ -684,8 +941,7 @@
     return false;
   };
 
-  // Every visible, enabled advance button on screen, best name first. `accept`
-  // lets the caller drop a button it has already pressed its fill of.
+  // `accept` drops buttons already pressed their fill.
   const advanceButtons = (accept) => {
     const found = [];
     const walk = (node) => {
@@ -706,8 +962,7 @@
     return null;
   };
 
-  // Debug aid: every visible button on screen, allow-listed or not, so an
-  // unknown screen can be pinned from the console without guessing.
+  // Debug: every visible button, allow-listed or not.
   const screenButtons = () => {
     const out = [];
     const walk = (node) => {
@@ -721,10 +976,16 @@
     return out;
   };
 
-  // Last resort for a screen that advances on a tap ANYWHERE rather than through
-  // a named button, which several of the reward screens do. The PC client has
-  // cc.sys.isMobile false and registers mouse handlers only, so a synthetic
-  // mousedown/up/click on the canvas is exactly what a real tap looks like to it.
+  // The quest result screen (q_003_1, btn_back_top + btn_retry) still answers
+  // getBattleId() and keeps the #!battle hash (recorded live).
+  const onResultScreen = () =>
+    screenButtons().some((name) => name === 'btn_back_top' || name === 'btn_retry');
+  const battleGone = () => !activeScene() || onResultScreen();
+
+  const isRaid = (questType) => /raid/i.test(String(questType));
+
+  // Last resort for screens that advance on a tap anywhere. The PC client
+  // registers mouse handlers only (cc.sys.isMobile false).
   const clickCanvas = () => {
     const canvas = document.querySelector('canvas');
     if (!canvas) return false;
@@ -739,8 +1000,7 @@
     return true;
   };
 
-  // Raid support ("rescue") request. Drops targets that are not currently usable;
-  // the server enforces a 5 minute cooldown per target.
+  // Drops targets not currently usable; server cooldown 5 min per target.
   const sendSupportRequest = async () => {
     const scene = activeScene();
     if (!scene) return { skipped: 'no-scene' };
@@ -753,7 +1013,7 @@
     const friends = status.to_friends?.status === 'usable';
     const union = status.to_union_members?.status === 'usable';
     if (!all && !friends && !union) return { skipped: 'on_cooldown', status };
-    // Prefer the game's own object so the in-game popup state stays in sync.
+    // The game's own object keeps the in-game popup in sync.
     let helpStatus = null;
     try { helpStatus = kh.createInstance('raidHelpRequestStatus'); } catch (_) {}
     const response = (helpStatus && helpStatus.requestHelp)
@@ -762,16 +1022,23 @@
     return { sent: { all, friends, union }, result: unwrap(response) };
   };
 
-  /**
-   * Walk out of a finished battle through the client's own end sequence.
-   *
-   * kh.NextButton.emulateNextButtonPress is the "battle finished, tap to
-   * continue" press and endBattle() is its programmatic equivalent, tried once if
-   * pressing gets nowhere. Everything after that is the reward screens, which are
-   * plain popups, so keep pressing until the battle scene is gone.
-   */
-  const exitBattle = async () => {
+  // False if the scene went away (left, result screen) or time ran out.
+  const waitRebuilt = async (ms) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (battleGone()) return false;
+      if (engageable(activeScene())) return true;
+      await sleep(500);
+    }
+    return false;
+  };
+
+  // Walk out through the client's end sequence: kh.NextButton press,
+  // endBattle() once if stuck, then the reward popups until the scene is gone.
+  // `rebuilt`: second pass after a stuck-exit reload, no reload again.
+  const exitBattle = async ({ rebuilt = false } = {}) => {
     const out = { pressed: [], left: false };
+    const questType = activeScene()?.getQuestType?.();
     try {
       if (kh.NextButton?.emulateNextButtonPress) {
         kh.NextButton.emulateNextButtonPress();
@@ -783,11 +1050,12 @@
     let endTried = false;
     let taps = 0;
     let misses = 0;
-    // Every press is capped, per button and in total. A screen that does not move
-    // will happily hand back the same button forever, and the last version pressed
-    // one 43 times before the timeout saved it.
+    // Every press capped, per button and in total: a stuck screen once had one
+    // button pressed 43 times.
     while (Date.now() < deadline && out.pressed.length < CONFIG.maxExitPresses) {
-      if (!activeScene()) { out.left = true; break; }
+      // The result screen is the hoster's / quest loop's to leave; a tap or
+      // reload there aims at a battle no longer drawn.
+      if (battleGone()) { out.left = true; break; }
       const hit = pressAdvance((name) => (used.get(name) || 0) < CONFIG.maxPressesPerButton);
       if (hit) {
         used.set(hit, (used.get(hit) || 0) + 1);
@@ -795,8 +1063,8 @@
         misses = 0;
       } else {
         misses += 1;
-        // Nothing left to press. Report what IS on screen once -- the widget names
-        // are the only thing this path needs -- then try endBattle() and a tap.
+        // Nothing to press: log what is on screen once, then try endBattle()
+        // and a tap.
         if (misses === 1) {
           out.seen = screenButtons();
           console.warn('[Kamihime] nothing to press; buttons on screen:', out.seen);
@@ -811,52 +1079,284 @@
       }
       await sleep(CONFIG.exitPressMs);
     }
-    out.left = out.left || !activeScene();
-    // Reload only while a battle scene is genuinely still up: off one, reloadBattle
-    // throws inside the client (observed: _adviceBalloonController is null).
-    if (!out.left && activeScene() && CONFIG.reloadOnStuckExit) {
+    out.left = out.left || battleGone();
+    // Reload only while a raid scene is really up: off one, reloadBattle throws
+    // in the client (_adviceBalloonController null). A finished raid rebuilds
+    // onto its end screen, so walk that out once more.
+    if (!out.left && !rebuilt && CONFIG.reloadOnStuckExit && isRaid(questType)) {
       try { doReload(); out.reloaded = true; } catch (error) { out.reloadError = String(error); }
+      if (out.reloaded) {
+        await waitRebuilt(CONFIG.holdRebuildWaitMs);
+        if (battleGone()) out.left = true;
+        else {
+          out.again = await exitBattle({ rebuilt: true });
+          out.left = out.again.left;
+        }
+      }
     }
     return out;
   };
 
-  // Terminal battles. A raid defeat keeps the battle open for the rescue flow, so
-  // that one rebuilds the scene; everything else walks out for real.
-  const finishBattle = async (outcome, questType) => {
-    const out = { outcome, support: null };
+  // has_own_unverified / help_unverified_count: how the client learns a raid
+  // ended while its player wasn't acting.
+  const questInfo = async () => {
+    try {
+      const http = kh.createInstance('apiABattles')._http;
+      return unwrap(await http.get({ url: '/a_quest_info' }));
+    } catch (_) { return null; }
+  };
+
+  // Last item response, whoever sent it (player or script). A hold wakes on it:
+  // an Elixir revives a wiped party.
+  const itemWatch = { at: 0 };
+  let itemWatchInstalled = false;
+  const installItemWatch = () => {
+    if (itemWatchInstalled) return;
+    const proto = hasGame() ? kh.Api?.InABattles?.prototype : null;
+    if (!proto || typeof proto.postUseItem !== 'function') return;
+    itemWatchInstalled = true;
+    if (proto.__khItemWatch) return;
+    proto.__khItemWatch = true;
+    const original = proto.postUseItem;
+    proto.postUseItem = function (...args) {
+      const promise = original.apply(this, args);
+      onResponse(promise, () => { itemWatch.at = Date.now(); });
+      return promise;
+    };
+  };
+
+  const partyWiped = (state) => {
+    const members = state?.status?.party_members || [];
+    return members.length > 0 && members.every((member) => Number(member.hp || 0) <= 0);
+  };
+
+  // A dead enemy's slot comes back as {} or [], not hp 0 (the client's
+  // _checkEnemiesDownConditions). A finished raid's /start also reports the
+  // party at full HP, so 'revived' is only read with an enemy still up and
+  // after the unverified check.
+  const enemyDown = (e) => e == null || typeof e !== 'object' || !Object.keys(e).length
+    || (e.hp != null && Number(e.hp) <= 0);
+
+  // Has a raid we can't act in ended?
+  //   'enemy-dead'     every enemy slot empty or at 0 HP
+  //   'result-pending' a new unverified result since the hold began (winner unknown)
+  //   'expired'        raid timer ran out
+  //   'revived'        our party can act again
+  // null while running. watchRevive is off when the hold began on a party not
+  // all at 0 HP (defeat by scenario command), or it would bounce straight back.
+  const raidVerdict = async (questType, baseline, watchRevive) => {
+    if (onResultRoute()) return 'result-screen';
+    let fresh = null;
+    try { fresh = unwrap(await new kh.Api.InABattles().getStart(questType)); } catch (_) {}
+    let revived = false;
+    if (fresh) {
+      const enemies = Array.isArray(fresh.enemy) ? fresh.enemy : [];
+      if (enemies.length && enemies.every(enemyDown)) return 'enemy-dead';
+      const secs = Number(fresh.raid_info?.time_left?.seconds ?? fresh.time_left?.seconds);
+      if (Number.isFinite(secs) && secs <= 0) return 'expired';
+      revived = watchRevive && !partyWiped(fresh) && fresh.can_action !== false
+        && enemies.some((e) => !enemyDown(e));
+    }
+    const info = await questInfo();
+    if (info && baseline) {
+      if (info.has_own_unverified && !baseline.has_own_unverified) return 'result-pending';
+      if (info.in_progress?.is_unverified && !baseline.in_progress?.is_unverified) {
+        return 'result-pending';
+      }
+      if (Number(info.help_unverified_count) > Number(baseline.help_unverified_count)) {
+        return 'result-pending';
+      }
+    }
+    return revived ? 'revived' : null;
+  };
+
+  // Sit in a wiped raid until it ends. Every holdReloadMs: bail if the scene
+  // left, ask if the raid is over, else reload (as the in-game button) and
+  // resend the help request when off cooldown. Inside runBattle, so the main
+  // loop can't re-engage meanwhile; 'holding' tells the hoster. A mode switch
+  // doesn't end it: nothing here acts.
+  const holdAfterDefeat = async (battleId, questType, lastSupportAt) => {
+    const hold = { since: Date.now(), reloads: 0, checks: 0, supports: 0, over: null };
+    self.status = 'holding';
+    self.holding = hold;
+    const baseline = await questInfo();
+    let watchRevive = false;
+    try {
+      watchRevive = partyWiped(unwrap(await new kh.Api.InABattles().getStart(questType)));
+    } catch (_) {}
+    const deadline = Date.now() + CONFIG.holdMaxMs;
+    let supportAt = lastSupportAt;
+    logLine(`party chết: giữ trận ${battleId} tới khi raid kết thúc`);
+    overlay.status('party chết: chờ raid kết thúc');
+    console.info('[Kamihime] party down in raid', battleId, '- holding until the raid ends');
+
+    // Checked every poll, not once per holdReloadMs: the hoster gives a new
+    // battle 45s to be claimed. A reload's rebuild shows no battle scene for a
+    // while. Not battleGone(): a wiped raid party's popups may carry btn_retry.
+    let goneSince = null;
+    const leftBattle = () => {
+      const scene = activeScene();
+      if (scene && scene.getBattleId() === battleId && !onResultRoute()) {
+        goneSince = null;
+        return false;
+      }
+      goneSince = goneSince ?? Date.now();
+      const grace = !scene && isRebuilding() ? CONFIG.holdRebuildWaitMs : 3000;
+      return Date.now() - goneSince >= grace;
+    };
+    installItemWatch();
+    while (Date.now() < deadline) {
+      const waitFrom = Date.now();
+      while (Date.now() - waitFrom < CONFIG.holdReloadMs && itemWatch.at < waitFrom
+          && !leftBattle()) {
+        await sleep(CONFIG.pollMs);
+      }
+      if (leftBattle()) { hold.over = onResultRoute() ? 'result-screen' : 'left'; break; }
+      // After an item, check for a revive whatever the hold began on.
+      if (itemWatch.at >= waitFrom) {
+        logLine('có item vừa được dùng: kiểm tra team hồi sinh');
+        watchRevive = true;
+      }
+      if (isRebuilding()) continue;
+      hold.checks += 1;
+      hold.lastCheck = Date.now();
+      const verdict = await raidVerdict(questType, baseline, watchRevive);
+      if (verdict) { hold.over = verdict; break; }
+      if (CONFIG.supportRequestOnDefeat && Date.now() - supportAt >= CONFIG.holdSupportEveryMs) {
+        try {
+          const sent = await sendSupportRequest();
+          if (sent?.sent) { hold.supports += 1; supportAt = Date.now(); }
+        } catch (_) { /* cooldown or raid full; try again next round */ }
+      }
+      try { doReload(); hold.reloads += 1; } catch (e) { hold.reloadError = String(e); }
+      await waitRebuilt(CONFIG.holdRebuildWaitMs);
+    }
+    if (!hold.over) hold.over = 'hold-timeout';
+    self.holding = null;
+    logLine(`hết giữ trận ${battleId}: ${hold.over} (${hold.reloads} reload)`);
+    overlay.status('');
+    console.info('[Kamihime] hold over for battle', battleId, hold);
+    return hold;
+  };
+
+  const HOLD_FINISHED = ['enemy-dead', 'result-pending', 'expired', 'result-screen'];
+
+  // A raid defeat keeps the battle open: rebuild and hold until the raid ends,
+  // then walk out. Everything else walks out now. `live` tells the hoster the
+  // battle still runs server-side (next/OK would act inside it).
+  const finishBattle = async (outcome, questType, battleId) => {
+    const out = { outcome, support: null, live: false };
+    let supportAt = 0;
     if (outcome === 'defeat' && CONFIG.supportRequestOnDefeat) {
       try { out.support = await sendSupportRequest(); } catch (e) { out.support = { error: String(e) }; }
+      if (out.support?.sent) supportAt = Date.now();
     }
     await sleep(CONFIG.reloadDelayMs);
-    if (!activeScene()) { out.left = 'scene-already-gone'; return out; }
-    if (outcome === 'defeat' && /raid/i.test(String(questType))) {
+    // A defeat is judged on the scene alone: a btn_retry on the wiped party's
+    // screen must not skip the hold.
+    if (outcome === 'defeat' ? !activeScene() : battleGone()) {
+      out.left = 'scene-already-gone';
+      return out;
+    }
+    if (outcome === 'defeat' && isRaid(questType)) {
       try { doReload(); out.reloaded = true; } catch (e) { out.reloadError = String(e); }
+      out.live = true;
+      if (!CONFIG.holdOnRaidDefeat) return out;
+      await waitRebuilt(CONFIG.holdRebuildWaitMs);
+      out.hold = await holdAfterDefeat(battleId, questType, supportAt);
+      if (!HOLD_FINISHED.includes(out.hold.over)) return out;
+      out.live = false;
+      // Rebuild so the client draws the end screen, then leave through it.
+      if (!battleGone()) {
+        try { doReload(); } catch (_) {}
+        await waitRebuilt(CONFIG.holdRebuildWaitMs);
+      }
+      if (CONFIG.exitOnFinish && !battleGone()) out.exit = await exitBattle({ rebuilt: true });
       return out;
     }
     if (CONFIG.exitOnFinish) out.exit = await exitBattle();
     return out;
   };
 
+  const releaseBossScript = () => {
+    const bound = bossLink.bound;
+    bossLink.bound = null;
+    if (bound?.prevMode && control.mode === 'script') setMode(bound.prevMode, { persist: false });
+  };
+
+  // Loads the boss's last script once per battle, so Load + Resume / Từ đầu in
+  // it stick, then remembers whichever saved script Script mode runs on it.
+  // Unsaved editor text is never replaced. Returns the state it read.
+  const pickBossScript = async (battleId, questType) => {
+    // setMode clears the token, which would re-enter this battle after a Stop.
+    const token = self.lastSceneToken;
+    if (bossLink.bound && bossLink.bound.battleId !== battleId) releaseBossScript();
+    self.lastSceneToken = token;
+    let state = null;
+    try { state = unwrap(await new kh.Api.InABattles().getStart(questType)); } catch (_) { return null; }
+    const key = bossKeyOf(state);
+    bossLink.key = key;
+    bossLink.recName = null;
+    if (!key) { overlay.refresh(); return state; }
+    const recordings = loadRecordings();
+    const links = loadBossScripts();
+    const savedIdOf = (text) => Object.keys(recordings).find((id) => recordings[id].text === text);
+    if (links[key] && !recordings[links[key].recId]) {
+      delete links[key];
+      saveBossScripts(links);
+      logLine(`${key}: script đã nhớ bị xóa, bỏ`);
+    }
+    const picked = links[key] && recordings[links[key].recId];
+    if (picked && bossLink.bound?.battleId !== battleId && !loopHooks.running()) {
+      if (control.text !== picked.text && control.text.trim() && savedIdOf(control.text) == null) {
+        logLine(`${key}: editor có script chưa lưu, không thay bằng "${picked.name}"`);
+      } else {
+        bossLink.bound = { battleId, prevMode: control.mode === 'script' ? null : control.mode };
+        if (control.mode !== 'script') {
+          setMode('script', { persist: false });
+          self.lastSceneToken = token;
+        }
+        if (control.text !== picked.text) {
+          control.text = picked.text;
+          store.set('khAbility.script', control.text);
+          overlay.editorText(control.text);
+          control.pointer = 0;
+        }
+        logLine(`${key}: load "${picked.name}"`);
+      }
+    }
+    if (control.mode === 'script') {
+      const id = savedIdOf(control.text);
+      if (id != null && links[key]?.recId !== id) {
+        links[key] = { recId: id, at: Date.now() };
+        saveBossScripts(links);
+        logLine(`${key}: nhớ "${recordings[id].name}"`);
+      }
+    }
+    bossLink.recName = recordings[links[key]?.recId]?.name ?? null;
+    overlay.refresh();
+    return state;
+  };
+
   const runBattle = async (scene) => {
     const battleId = scene.getBattleId();
     const questType = scene.getQuestType();
-    // Snapshot the scene this run belongs to. A reload replaces it, and every
-    // await below is a point where that can happen mid-flight.
+    // Any await below may see a reload replace the scene.
     const startedOn = scene.__instanceId;
-    // A mode switch on the panel also retires this run.
+    const opening = await pickBossScript(battleId, questType);
     const runMode = control.mode;
-    const stale = () => sceneToken() !== startedOn || isRebuilding() || control.mode !== runMode;
+    const startedGen = control.gen;
+    const stale = () => sceneToken() !== startedOn || isRebuilding() || control.mode !== runMode
+      || control.gen !== startedGen;
     const api = new kh.Api.InABattles();
     const world = typeof kh.createInstance === 'function' ? kh.createInstance('battleWorld') : null;
     const getState = async () => unwrap(await api.getStart(questType));
     const commandsOf = (body) =>
       (Array.isArray(body?.scenario) ? body.scenario.map((step) => step.cmd) : []);
 
-    // Multi-stage quests keep ONE battle id across every stage; POST /start is
-    // what pulls the next stage down once the current boss is dead (see the
-    // captured run: 3x /start on battle 373808346). Both the stage number and the
-    // turn counter restart on each stage, so neither can be compared blindly
-    // across a stage boundary.
+    // Multi-stage quests keep one battle id; POST /start pulls the next stage
+    // (captured: 3x /start on battle 373808346). Stage number and turn counter
+    // restart per stage.
     const stageNo = (state) => {
       const stage = state?.stage;
       if (stage == null) return null;
@@ -870,8 +1370,7 @@
       const value = stage.max ?? stage.max_number ?? stage.total ?? stage.last;
       return Number.isFinite(Number(value)) ? Number(value) : null;
     };
-    // `win` is emitted at the end of every stage, not only the last one. Re-read
-    // state to tell "quest finished" from "next stage loaded".
+    // `win` ends every stage, not just the last; re-read to tell which.
     const settleWin = async () => {
       let fresh = null;
       try { fresh = await getState(); } catch (_) { return { done: true, state: null }; }
@@ -881,6 +1380,30 @@
       const done = !(current != null && max != null && current < max);
       if (!done) logLine(`stage clear -> stage ${current}/${max}`);
       return { done, state: fresh };
+    };
+
+    // can_action false: never captured live, and raids have no stage info, so
+    // settleWin alone once walked live battles out. A fresh read decides:
+    //   'go'   next stage loaded, or action allowed again
+    //   'over' boss dead, timer out, or no enemy to tell by
+    //   'wait' refused with the boss alive; ends the run, the main loop re-arms
+    const settleCannotAct = async () => {
+      const outcome = await settleWin();
+      const fresh = outcome.state;
+      if (!outcome.done) return { verdict: 'go', state: fresh, stage: true };
+      if (!fresh) return { verdict: 'over', state: null };
+      const enemies = (fresh.enemy || []).filter((enemy) => enemy && enemy.hp != null);
+      const secs = Number(fresh.raid_info?.time_left?.seconds ?? fresh.time_left?.seconds);
+      if (!enemies.length || enemies.every((enemy) => Number(enemy.hp) <= 0)
+        || (Number.isFinite(secs) && secs <= 0)) {
+        return { verdict: 'over', state: fresh };
+      }
+      if (fresh.can_action !== false) {
+        logLine('can_action=false rồi lại true: đánh tiếp');
+        return { verdict: 'go', state: fresh };
+      }
+      logLine('can_action=false, boss còn sống: chờ rồi vào lại trận');
+      return { verdict: 'wait', state: fresh };
     };
 
     const abilityObjectAt = (position, slot) => {
@@ -903,27 +1426,70 @@
       }));
     };
     const readySummon = (state) => {
+      if (soulDown(state)) return null;
       const turns = state?.status?.summon_turns || [];
       for (let pos = turns.length - 1; pos >= 0; pos -= 1) {
         if (Number(turns[pos]) === 0) return { summonPos: pos, cooldown: 0 };
       }
       return null;
     };
-    // POST /ability and /summon_attack return the same `status` block that
-    // GET /start does, so re-fetching it is a wasted request. The response omits
-    // the top-level `ability` definitions and `fallen`, which are carried forward.
-    // That is NOT safe for every field: `ready` / `is_condition_satisfy` inside the
-    // definitions go stale when a skill resets another skill's cooldown, so a
-    // "not usable" verdict on merged state is re-checked against a full read.
-    // `fallen` is refreshed only when someone has died and a revive target might
-    // be needed.
+    // /ability and /summon_attack return the same `status` as /start, minus the
+    // `ability` definitions and `fallen` (carried forward). Their ready /
+    // is_condition_satisfy go stale when a skill resets another's cooldown, so
+    // a "not usable" verdict on merged state is re-checked with a full read.
     const mergeStatus = (previous, body) => (!body?.status ? previous
       : { ...previous, status: body.status, can_action: body.can_action });
+    // Team heal (CONFIG.emergencyHeal); returns the state to carry on with.
+    // Once per turn. Tracked per battle id outside the run, so a reload or
+    // re-arm doesn't send the stamp again.
+    const emergencyHeal = async (state) => {
+      if (!CONFIG.emergencyHeal) return state;
+      if (healTrack.battleId !== battleId) Object.assign(healTrack, { battleId, turn: undefined, stamps: 0 });
+      const heal = healTrack;
+      const ratio = teamHpRatio(state);
+      if (ratio == null || ratio >= CONFIG.emergencyHealRatio || !hasHealable(state)) return state;
+      const turn = state?.turn?.number ?? null;
+      if (turn != null && heal.turn === turn) return state;
+      heal.turn = turn;
+      const pct = (value) => `${Math.round(value * 100)}%`;
+      let live = state;
+      if (heal.stamps < CONFIG.maxHealStampsPerBattle) {
+        heal.stamps += 1;
+        try {
+          const body = unwrap(await api.postStamp(questType, -Math.abs(CONFIG.healStampId)));
+          const items = body?.cure_item_status?.cure_items;
+          if (Array.isArray(items)) live = { ...live, status: { ...live.status, cure_items: items } };
+          logLine(`HP team ${pct(ratio)}: thả stamp ${CONFIG.healStampId}`
+            + (Array.isArray(items) ? `, Super Potion x${cureCount(live, CURE_ALL)}` : ', không nhận thuốc'));
+        } catch (error) {
+          logLine(`HP team ${pct(ratio)}: thả stamp lỗi: ${errorText(error)}`);
+        }
+        await sleep(CONFIG.abilityDelayMs);
+        if (stale()) return live;
+      }
+      if (cureCount(live, CURE_ALL) <= 0) {
+        logLine(`HP team ${pct(ratio)}: hết Super Potion`);
+        return live;
+      }
+      try {
+        // Recorded: POST .../cure-medic/use {quest_type}, no chara_pos; answers
+        // like /ability.
+        const body = unwrap(await api.postUseItem(questType, CURE_ALL));
+        live = mergeStatus(live, body);
+        const after = teamHpRatio(live);
+        logLine(`HP team ${pct(ratio)}${after == null ? '' : ` -> ${pct(after)}`}: dùng Super Potion`
+          + ` (còn ${cureCount(live, CURE_ALL)})`);
+      } catch (error) {
+        logLine(`HP team ${pct(ratio)}: dùng Super Potion lỗi: ${errorText(error)}`);
+      }
+      await sleep(CONFIG.abilityDelayMs);
+      overlay.party(partyText(live));
+      return live;
+    };
     const needsFallenRefresh = (state) =>
       (state?.status?.party_members || []).some((member) => Number(member.hp) <= 0)
       && (state?.fallen || []).length === 0;
-    // A cooldown that went back to 0 between two reads within a turn: something
-    // just reset it. Logged so resets can be read off the panel.
+    // A cooldown back at 0 within a turn: something reset it.
     const logResets = (before, after) => {
       const was = before?.status?.ability_turns || [];
       (after?.status?.ability_turns || []).forEach((turns, pos) => (turns || []).forEach((cd, slot) => {
@@ -933,8 +1499,8 @@
       }));
     };
 
-    // Mirrors kh.Ability._rejectNotSelectableMember: not_selectable_members is an
-    // object whose values carry {avatar_id, is_job}.
+    // As kh.Ability._rejectNotSelectableMember; values carry {avatar_id,
+    // is_job}.
     const isNotSelectable = (abilityData, member) => {
       const blocked = abilityData?.not_selectable_members;
       if (!blocked) return false;
@@ -942,10 +1508,8 @@
         blocked[key]?.avatar_id === member.avatar_id && blocked[key]?.is_job === member.is_job);
     };
 
-    // Mirrors AutoScenario.Handler._getAbilityTarget and the three
-    // _getPartyMemberSingle*Target pickers. `needed` distinguishes "this ability
-    // takes no member target" from "it needs one and none resolved" -- the game
-    // skips the ability entirely in the second case.
+    // As AutoScenario.Handler._getAbilityTarget + _getPartyMemberSingle*Target.
+    // `needed` with no target: the game skips the ability.
     const resolveMemberTarget = (state, abilityData) => {
       if (!abilityData?.party_member_selectable) return { needed: false, target: null };
       const type = abilityData.party_member_selectable_type;
@@ -969,8 +1533,8 @@
       return { needed: true, target: { pos: pick.index, isJob: Boolean(pick.is_job), id: pick.id } };
     };
 
-    // kh.Ability.getAutoModePriority: server-supplied auto_priority wins, then the
-    // reload-ability table, then the colour table.
+    // As kh.Ability.getAutoModePriority: server auto_priority, then the reload
+    // table, then colour.
     const priorityScoreFor = (position, slot, abilityData) => {
       const live = abilityObjectAt(position, slot)?.getAutoModePriority?.();
       if (Number.isFinite(Number(live))) return Number(live);
@@ -980,9 +1544,8 @@
       return AUTO_PRIORITY_COLOR[String(abilityData?.color || '').toLowerCase()] ?? 0;
     };
 
-    // kh.Ability.isUsable() is `ready && !is_banned && is_condition_satisfy`, and
-    // _isAvailableAbility additionally drops abilities whose member target cannot
-    // be resolved. All of it is already in the /start payload.
+    // As kh.Ability.isUsable() (ready && !is_banned && is_condition_satisfy)
+    // plus _isAvailableAbility's target check.
     const abilityInfo = (state, position, slot) => {
       const data = state?.ability?.[position]?.[slot] || abilityDataAt(position, slot) || null;
       const member = state?.status?.party_members?.[position] || null;
@@ -1003,9 +1566,9 @@
       return out;
     };
 
-    // Mirrors _playAvailableAbility + _getHighestPriorityAvailableAbility: walk
-    // characters in position order, take the best ability *within* the first
-    // character that has one, breaking ties by reservoir sampling.
+    // As _playAvailableAbility + _getHighestPriorityAvailableAbility: first
+    // character (by position) with a usable ability, its best one, ties by
+    // reservoir sampling.
     const pickNextAbility = (state) => {
       const team = makeTeam(state);
       for (const rank of POSITION_PRIORITY) {
@@ -1025,8 +1588,7 @@
       return null;
     };
 
-    // Reporting only. The execute path uses pickNextAbility, which re-evaluates
-    // against fresh state after every cast.
+    // Reporting only.
     const candidatesFor = (state) => {
       const team = makeTeam(state);
       const candidates = [];
@@ -1051,7 +1613,16 @@
         a.positionRank - b.positionRank || b.priorityScore - a.priorityScore);
     };
 
-    const initial = await getState();
+    const initial = opening ?? await getState();
+    // After Từ đầu, the retired run's abort lines land after the clear, and an
+    // in-flight step may move the pointer. Start clean.
+    if (runMode === 'script' && control.restart) {
+      control.restart = false;
+      control.pointer = 0;
+      control.battleId = null;
+      overlay.clearLog();
+      overlay.refresh();
+    }
     logLine(`=== battle ${battleId} (${questType}) ===`);
     overlay.party(partyText(initial));
     console.table(partyRows(initial));
@@ -1073,9 +1644,8 @@
       return result;
     }
 
-    // Script mode: one line, one request, in order. Everything the server would
-    // reject is checked first, and a failed line pauses the run in place until
-    // the panel's Resume (re-read state, re-check the line) or Stop.
+    // Script mode: everything the server would reject is checked first; a
+    // failed line pauses until Resume (re-read, re-check) or Stop.
     const pickTarget = (state, abilityData, pos) => {
       const member = state?.status?.party_members?.[pos];
       if (!member || isNotSelectable(abilityData, member)) return null;
@@ -1125,14 +1695,14 @@
     };
 
     const checkSummon = (state, cmd) => {
+      if (soulDown(state)) return `U${cmd.pos + 1}: Soul đã chết, không summon được`;
       const turns = state?.status?.summon_turns || [];
       if (cmd.pos >= turns.length) return `U${cmd.pos + 1} không tồn tại`;
       const cooldown = Number(turns[cmd.pos]);
       return cooldown === 0 ? null : `U${cmd.pos + 1} còn hồi ${cooldown} lượt`;
     };
 
-    // Who stands where, and alive or not. A death, or a reserve taking a slot,
-    // breaks every later `P<n>` line, so the script stops on either.
+    // A death or a reserve taking a slot breaks later `P<n>` lines.
     const rosterOf = (state) => (state?.status?.party_members || [])
       .map((member) => ({ id: member.id, name: member.name, alive: Number(member.hp) > 0 }));
     const rosterChanges = (was, now) => now.flatMap((member, pos) => {
@@ -1144,8 +1714,7 @@
       return before.alive && !member.alive ? [`P${pos + 1} ${shortName(member.name)} đã chết`] : [];
     });
 
-    // A turn went by: the turn counter moved, or a new stage started (which
-    // restarts it). Unreadable numbers count as moved -- nothing to compare.
+    // Turn counter moved, or a new stage restarted it. Unreadable = moved.
     const turnPassed = (before, after) => {
       const beforeStage = stageNo(before);
       const afterStage = stageNo(after);
@@ -1154,9 +1723,8 @@
       const afterTurn = Number(after?.turn?.number);
       return !(Number.isFinite(beforeTurn) && Number.isFinite(afterTurn)) || afterTurn > beforeTurn;
     };
-    // Did a step the client saw fail reach the server anyway (timeout, dropped
-    // connection)? Its mark is in the fresh state: the turn moved for an attack,
-    // the cooldown started for a skill or summon.
+    // Did a step that failed client-side land anyway (timeout)? Attack: turn
+    // moved. Skill or summon: cooldown started.
     const stepLanded = (cmd, before, after) => {
       if (cmd.kind === 'attack') return turnPassed(before, after);
       const cooldownOf = (state) => Number(cmd.kind === 'skill'
@@ -1174,9 +1742,9 @@
       overlay.selectLine(index);
       const how = await new Promise((resolve) => {
         control.waiter = resolve;
-        // The battle can end or reload while paused (played out by hand, manual
-        // reload). Let go then, or the main loop would sit here and never pick
-        // up the next battle. No requests: polling a finished battle errors.
+        // The battle may end or reload while paused: let go, or the main loop
+        // never picks up the next one. No requests: polling a finished battle
+        // errors.
         const watch = setInterval(() => {
           if (control.waiter !== resolve) clearInterval(watch);
           else if (stale()) { clearInterval(watch); release('stale'); }
@@ -1190,17 +1758,16 @@
       return how;
     };
 
-    // Returns 'auto' when the script hands the battle over (`end auto`).
+    // 'auto' when the script hands over (`end auto`).
     const scriptLoop = async () => {
-      // A Stop that landed after the last run had already finished is stale here.
+      // A Stop that landed after the last run finished is stale.
       control.stopRequested = false;
       let liveState = initial;
       let known = rosterOf(initial);
-      // Pause on a line; false on Stop or when the battle moved on. On Resume the
-      // state is re-read, since the battle may have been played on by hand, and
-      // whatever the roster is now counts as acknowledged. A failed read pauses
-      // again rather than throwing: a throw would spend the main loop's error
-      // budget and pop the client's error dialog on every re-entry.
+      // Pause on a line; false on Stop or when the battle moved on. Resume
+      // re-reads state (it may have been played by hand). A failed read pauses
+      // again: a throw would spend the error budget and pop an error dialog per
+      // re-entry.
       const hold = async (index, message) => {
         let reason = message;
         for (;;) {
@@ -1218,7 +1785,41 @@
           return true;
         }
       };
+      // Death, swap or wrong party per `fallback`: 'auto', 'go', 'held'
+      // (paused, resumed), null = Stop.
+      const fallBack = async (why) => {
+        const fallback = scriptFallback();
+        if (fallback === 'auto') {
+          logLine(`${why} -> fallback auto`);
+          overlay.status('fallback auto: auto đánh nốt trận này');
+          return 'auto';
+        }
+        if (fallback === 'continue') {
+          logLine(`${why} -> fallback continue`);
+          return 'go';
+        }
+        if (!await hold(control.pointer, why)) return null;
+        // `fallback auto` written while paused: hand over now.
+        if (scriptFallback() === 'auto') {
+          logLine(`${why} -> fallback auto (sửa lúc pause)`);
+          overlay.status('fallback auto: auto đánh nốt trận này');
+          return 'auto';
+        }
+        return 'held';
+      };
       logLine(`--- turn ${liveState?.turn?.number ?? '?'} ---`);
+      // Party check on the first entry into each battle, whatever the pointer
+      // (a Stop or a battle that ended paused leaves it mid-script). A reload
+      // re-entry skips it: a reserve may hold a slot by then.
+      const newBattle = control.battleId !== battleId;
+      control.battleId = battleId;
+      if (newBattle || !scriptStarted()) {
+        const wrong = partyMismatch(liveState);
+        if (wrong.length) {
+          const how = await fallBack(`sai party: ${wrong.join(', ')}`);
+          if (how === 'auto' || how === null) return how;
+        }
+      }
       for (let steps = 0; steps < CONFIG.maxScriptSteps; steps += 1) {
         if (stale()) { result.aborted = 'scene-reloaded'; return null; }
         if (control.stopRequested) {
@@ -1226,26 +1827,35 @@
           result.stopped = true;
           return null;
         }
-        if (isDefeated(liveState)) {
+        // Wiped party with `item el` next: the Elixir revives (reported live),
+        // so run it before calling the battle lost.
+        const upcoming = isDefeated(liveState) ? nextStep() : null;
+        const reviving = upcoming?.cmd?.kind === 'item' && upcoming.cmd.code === 'el'
+          && cureCount(liveState, ITEM_BY_CODE.el.name) > 0;
+        if (reviving) logLine(`L${upcoming.index + 1}: cả team chết, dùng Elixir trước khi tính thua`);
+        if (!reviving && isDefeated(liveState)) {
           result.failed = true;
           result.defeated = true;
           result.failureReason = 'all party members are defeated';
           return null;
         }
-        if (liveState?.can_action === false) {
-          const outcome = await settleWin();
-          if (outcome.done) { result.stalled = 'can_action-false'; return null; }
-          result.stagesCleared += 1;
+        if (!reviving && liveState?.can_action === false) {
+          const outcome = await settleCannotAct();
+          if (outcome.verdict === 'over') { result.stalled = 'can_action-false'; return null; }
+          if (outcome.verdict === 'wait') { result.stalled = 'can_action-wait'; return null; }
+          if (outcome.stage) result.stagesCleared += 1;
           liveState = outcome.state;
           continue;
         }
         const now = rosterOf(liveState);
-        const changes = rosterChanges(known, now);
-        known = now;
+        const changes = reviving ? [] : rosterChanges(known, now);
+        if (!reviving) known = now;
         if (changes.length) {
-          if (!await hold(control.pointer, changes.join(', '))) return null;
-          continue;
+          const how = await fallBack(changes.join(', '));
+          if (how === 'auto' || how === null) return how;
+          if (how === 'held') continue;
         }
+        // No emergencyHeal: a script uses its own `stamp` / `item` lines.
 
         const step = nextStep();
         if (!step) {
@@ -1259,12 +1869,11 @@
           continue;
         }
         if (cmd.kind === 'end' && cmd.then === 'auto') { logLine(`${line} end -> auto`); return 'auto'; }
-        // `end attack` keeps the pointer on itself and attacks until the battle ends.
         const repeat = cmd.kind === 'end';
         if (repeat) cmd = { kind: 'attack', burst: null };
         overlay.status(`▶ ${line}: ${step.raw}`);
 
-        // 'send' once the request is out: a failure before that sent nothing.
+        // 'send' once the request is out; a failure before that sent nothing.
         let phase = 'read';
         let sentFrom = liveState;
         let body = null;
@@ -1273,7 +1882,7 @@
             if (needsFallenRefresh(liveState)) liveState = await getState();
             let check = checkSkill(liveState, cmd);
             if (check.error) {
-              // Merged state may be stale (see mergeStatus): re-read before giving up.
+              // Merged state may be stale: re-read before giving up.
               const fresh = await getState();
               logResets(liveState, fresh);
               liveState = fresh;
@@ -1296,17 +1905,19 @@
               scenarioCommands: commandsOf(body)
             });
             logLine(`${line} P${cmd.pos + 1} S${cmd.slot + 1} ${shortName(check.member.name)}`
-              + (check.target ? ` -> P${check.target.pos + 1}` : ''));
+              + (check.target ? ` -> P${check.target.pos + 1}` : '') + dmgText(body));
           } else if (cmd.kind === 'summon') {
-            // Skipped, never paused (see parseLine): the eidolon on this run need
-            // not be the one the script was written or recorded with.
+            // Skipped, never paused: this run's eidolon may differ from the
+            // script's.
             const skip = (why) => {
               control.pointer = step.index + 1;
               result.summons.push({ line: step.index + 1, summonPos: cmd.pos, skipped: why });
               logLine(`${line} ${step.raw} bỏ qua: ${why}`);
             };
             const pos = cmd.pos ?? readySummon(liveState)?.summonPos ?? null;
-            const error = pos == null ? 'không có summon nào sẵn sàng' : checkSummon(liveState, { pos });
+            const error = pos == null
+              ? (soulDown(liveState) ? 'Soul đã chết, không summon được' : 'không có summon nào sẵn sàng')
+              : checkSummon(liveState, { pos });
             if (error) { skip(error); continue; }
             phase = 'send';
             try {
@@ -1316,7 +1927,56 @@
               continue;
             }
             result.summons.push({ line: step.index + 1, summonPos: pos, scenarioCommands: commandsOf(body) });
-            logLine(`${line} summon U${pos + 1}`);
+            logLine(`${line} summon U${pos + 1}${dmgText(body)}`);
+          } else if (cmd.kind === 'stamp' || cmd.kind === 'item') {
+            // Skipped, never paused. A failed request isn't re-sent: it may
+            // have landed.
+            const skip = (why) => {
+              control.pointer = step.index + 1;
+              logLine(`${line} ${step.raw} bỏ qua: ${why}`);
+            };
+            if (cmd.kind === 'stamp') {
+              phase = 'send';
+              try {
+                // Negative id = no_update_history, as recorded.
+                body = unwrap(await api.postStamp(questType, -cmd.id));
+              } catch (error) {
+                skip(`server từ chối: ${errorText(error)}`);
+                continue;
+              }
+              liveState = withCureItems(liveState, body);
+              const items = cureText(body?.cure_item_status?.cure_items);
+              logLine(`${line} stamp ${cmd.id}${items ? ` -> ${items}` : ''}`);
+            } else {
+              const item = ITEM_BY_CODE[cmd.code];
+              if (cureCount(liveState, item.name) <= 0) { skip(`hết ${item.label}`); continue; }
+              let charaPos = null;
+              if (item.single) {
+                const member = liveState?.status?.party_members?.[cmd.target];
+                if (!member || !onField(cmd.target) || Number(member.hp) <= 0) {
+                  skip(`P${cmd.target + 1} không dùng được (chết hoặc ở sub)`);
+                  continue;
+                }
+                if (Number(member.hp) >= Number(member.max_hp)) { skip(`P${cmd.target + 1} đầy máu`); continue; }
+                charaPos = cmd.target;
+              } else if (cmd.code === 'sp' && !hasHealable(liveState)) {
+                // Super Potion never revives.
+                skip('không ai cần hồi máu');
+                continue;
+              }
+              const before = teamHpRatio(liveState);
+              phase = 'send';
+              try {
+                body = unwrap(await api.postUseItem(questType, item.name, charaPos));
+              } catch (error) {
+                skip(`server từ chối: ${errorText(error)}`);
+                continue;
+              }
+              const after = teamHpRatio(mergeStatus(liveState, body));
+              const pct = (value) => (value == null ? '?' : `${Math.round(value * 100)}%`);
+              logLine(`${line} ${item.label}${item.single ? ` -> P${cmd.target + 1}` : ''}`
+                + ` (HP team ${pct(before)} -> ${pct(after)}, còn ${cureCount(mergeStatus(liveState, body), item.name)})`);
+            }
           } else {
             const target = typeof world?.getTarget === 'function' ? world.getTarget() : -1;
             const burst = cmd.burst ?? (CONFIG.forceBurst || (
@@ -1328,16 +1988,15 @@
               line: step.index + 1, target, burstEnabled: burst,
               turn: body?.turn ?? null, scenarioCommands: commandsOf(body)
             });
-            logLine(`${line} attack${burst ? ' (burst on)' : ''}`);
+            logLine(`${line} attack${burst ? ' (burst on)' : ''}${dmgText(body)}`);
           }
         } catch (error) {
           const sent = phase === 'send';
           if (!await hold(step.index, `${sent ? 'request' : 'đọc state'} lỗi: ${errorText(error)}`)) {
             return null;
           }
-          // Resending a step that did land would cast twice, or for an attack
-          // play an extra turn. Skip it when its mark is already in the fresh
-          // state -- unless Resume was pointed at another line on purpose.
+          // A step that did land would cast twice (or play an extra turn) if
+          // resent. Skip it, unless Resume was pointed elsewhere on purpose.
           if (sent && control.pointer === step.index && stepLanded(cmd, sentFrom, liveState)) {
             if (!repeat) control.pointer = step.index + 1;
             logLine(`${line} server đã nhận lệnh này trước khi lỗi, không gửi lại`);
@@ -1372,8 +2031,8 @@
             continue;
           }
           logLine(`--- turn ${liveState?.turn?.number ?? '?'} ---`);
-          // Turn guard, as in auto mode: an attack the server took without moving
-          // the turn would otherwise repeat forever under `end attack`.
+          // Turn guard: an attack that didn't move the turn would loop forever
+          // under `end attack`.
           if (!turnPassed(sentFrom, liveState)) {
             if (!await hold(control.pointer,
               `attack không qua lượt (turn ${liveState?.turn?.number ?? '?'})`)) return null;
@@ -1394,14 +2053,22 @@
     let pendingState = initial;
     let handoff = null;
     if (runMode === 'script') {
-      control.active = true;
-      try { handoff = await scriptLoop(); } finally { control.active = false; overlay.refresh(); }
-      pendingState = null;
+      // A battle given to Auto stays there on re-entry; the script would resume
+      // past a death it already counted.
+      if (control.handedOff === battleId) {
+        logLine('trận này đã fallback auto, auto đánh tiếp');
+        handoff = 'auto';
+      } else {
+        control.active = true;
+        try { handoff = await scriptLoop(); } finally { control.active = false; overlay.refresh(); }
+        pendingState = null;
+      }
+      if (handoff === 'auto') control.handedOff = battleId;
     }
     for (let cycle = 0; (runMode === 'auto' || handoff === 'auto') && cycle < CONFIG.maxCycles;
       cycle += 1) {
       if (stale()) { result.aborted = 'scene-reloaded'; break; }
-      const state = pendingState || await getState();
+      let state = pendingState || await getState();
       pendingState = null;
       if (stale()) { result.aborted = 'scene-reloaded'; break; }
       if (isDefeated(state)) {
@@ -1410,19 +2077,21 @@
         result.defeated = true;
         break;
       }
-      // The stage is already over: POST /start pulls the next one down, or there
-      // is no next one and the run is finished.
+      // Stage over (POST /start loads the next), run finished, or not an ending
+      // at all: see settleCannotAct.
       if (state?.can_action === false) {
-        const outcome = await settleWin();
-        if (outcome.done) { result.stalled = 'can_action-false'; break; }
-        result.stagesCleared += 1;
+        const outcome = await settleCannotAct();
+        if (outcome.verdict === 'over') { result.stalled = 'can_action-false'; break; }
+        if (outcome.verdict === 'wait') { result.stalled = 'can_action-wait'; break; }
+        if (outcome.stage) result.stagesCleared += 1;
         pendingState = outcome.state;
         continue;
       }
-      // Single evolving snapshot for this cycle: every mutating response folds its
-      // `status` back into it, so nothing re-fetches. stageAdvance is set when a
-      // `win` turns out to be a stage clear -- the rest of the cycle is skipped
-      // and the next one starts on the freshly loaded stage.
+      // Boss damage lands on the attack: HP is lowest at the start of a turn.
+      state = await emergencyHeal(state);
+      if (stale()) { result.aborted = 'scene-reloaded'; break; }
+      // One evolving snapshot per cycle: each response's `status` folds back
+      // in. stageAdvance: a `win` was a stage clear; skip to the next cycle.
       let liveState = state;
       let stageAdvance = false;
       const cycleResult = {
@@ -1435,19 +2104,16 @@
       overlay.party(partyText(state));
       logLine(`--- turn ${state?.turn?.number ?? '?'} ---`);
 
-      // Use the first summon that is ready before any character abilities.
       const summon = readySummon(state);
       if (summon) {
         try {
-          // The API client derives /v1/a_battles/{activeBattleId}/summon_attack
-          // from the current scene; no battle ID is hardcoded here.
           const body = unwrap(await api.postAttackSummonJson(questType, summon.summonPos));
           const before = liveState;
           liveState = mergeStatus(liveState, body);
           const commands = commandsOf(body);
           cycleResult.summon = { summonPos: summon.summonPos, scenarioCommands: commands };
           result.summons.push(cycleResult.summon);
-          logLine(`summon U${summon.summonPos + 1}`);
+          logLine(`summon U${summon.summonPos + 1}${dmgText(body)}`);
           logResets(before, liveState);
           if (commands.includes('win')) {
             const outcome = await settleWin();
@@ -1473,16 +2139,16 @@
       if (result.won || result.failed || result.aborted) break;
       if (stageAdvance) continue;
 
-      // The game plays ONE ability, then re-derives everything from fresh state.
-      // Doing the same keeps bans, conditions and targets accurate -- here the
-      // ability response itself supplies that fresh state.
-      // True while liveState is a full read; a cast leaves it merged (see mergeStatus).
+      // One ability at a time, re-deciding on fresh state as the game does; the
+      // ability response is that state. fullRead: liveState is a full read, not
+      // merged.
       let fullRead = true;
       for (let used = 0; used < CONFIG.maxAbilitiesPerCycle; used += 1) {
         if (stale()) { result.aborted = 'scene-reloaded'; break; }
         let choice = pickNextAbility(liveState);
         if (!choice && !fullRead) {
-          // Nothing usable on merged state: a reset may be hiding. Re-read once.
+          // Nothing usable on merged state: a reset may be hiding. Re-read
+          // once.
           const fresh = await getState();
           logResets(liveState, fresh);
           liveState = fresh;
@@ -1513,7 +2179,7 @@
           result.executed.push(entry);
           logLine(`P${choice.position + 1} S${choice.slot + 1} ${shortName(choice.member.name)}`
             + ` [${colorName(choice.data?.color)}]`
-            + (choice.target ? ` -> P${choice.target.pos + 1}` : ''));
+            + (choice.target ? ` -> P${choice.target.pos + 1}` : '') + dmgText(body));
           logResets(before, liveState);
           if (commands.includes('win')) {
             const outcome = await settleWin();
@@ -1524,16 +2190,14 @@
             stageAdvance = true;
             break;
           }
-          // The server says the stage is over even when no `win` command was
-          // scenario-encoded. Acting further just throws.
+          // Stage over with no `win` in the scenario; acting further throws.
           if (liveState?.can_action === false) {
             const outcome = await settleWin();
             if (!outcome.done) {
               result.stagesCleared += 1;
               cycleResult.stageAdvance = outcome.state?.stage ?? true;
             } else {
-              // No stage left to load. Do not claim a win here -- let the
-              // post-loop final check decide win/defeat from real state.
+              // No stage left: let the final check decide win/defeat.
               cycleResult.cannotAct = true;
             }
             pendingState = outcome.state;
@@ -1553,7 +2217,6 @@
         }
         await sleep(CONFIG.abilityDelayMs);
         if (stale()) { result.aborted = 'scene-reloaded'; break; }
-        // A revive target just became possible: take a full read.
         if (needsFallenRefresh(liveState)) { liveState = await getState(); fullRead = true; }
       }
       if (result.won || result.failed || result.aborted) break;
@@ -1569,7 +2232,7 @@
         cycleResult.attack =
           { target, burstEnabled, turn: body?.turn ?? null, scenarioCommands: commands };
         result.attacks.push(cycleResult.attack);
-        logLine(`attack${burstEnabled ? ' (burst on)' : ''}`);
+        logLine(`attack${burstEnabled ? ' (burst on)' : ''}${dmgText(body)}`);
         if (commands.includes('win')) {
           const outcome = await settleWin();
           if (outcome.done) { result.won = true; break; }
@@ -1597,8 +2260,7 @@
       const beforeTurn = Number(state?.turn?.number);
       const afterTurn = Number(afterAttack?.turn?.number);
       cycleResult.turnAfter = afterAttack?.turn || null;
-      // The turn counter restarts on a new stage, so a drop across a stage
-      // boundary is progress, not a stuck battle. Only compare within a stage.
+      // The turn counter restarts per stage: only compare within one.
       const beforeStage = stageNo(state);
       const afterStage = stageNo(afterAttack);
       const sameStage = !(beforeStage != null && afterStage != null && afterStage !== beforeStage);
@@ -1629,6 +2291,7 @@
       result.finalError = String(error);
     }
 
+    if (result.aborted && control.gen !== startedGen) result.aborted = 'restart';
     logLine(result.won ? '=== WIN ==='
       : result.defeated ? '=== DEFEAT ==='
         : result.stopped ? '=== stopped ==='
@@ -1640,38 +2303,46 @@
       console.info('[Kamihime] aborted:', result.aborted || 'stopped', result);
       return result;
     }
-    // A finished battle, won or lost, sends the script back to the top.
-    // can_action-false with no stage left is a win whose `win` command never
-    // showed up (walked out below).
-    if (runMode === 'script'
+    if (result.won) result.post = await finishBattle('win', questType, battleId);
+    else if (result.defeated) {
+      result.post = await finishBattle('defeat', questType, battleId);
+      const over = result.post.hold?.over;
+      // The raid died with us down: the win the hoster waits for.
+      // 'result-pending' counts the same.
+      if (over === 'enemy-dead' || over === 'result-pending' || over === 'result-screen') {
+        result.won = true;
+        result.wonAfterDefeat = over;
+      } else if (over === 'expired') {
+        result.expired = true;
+      } else if (over === 'revived') {
+        result.revived = true;
+      }
+    } else if (result.stalled === 'can_action-false' && CONFIG.exitOnFinish) {
+      // Refused with no stage left: over, the `win` just never showed. Walk out
+      // instead of re-entering.
+      result.ended = true;
+      result.post = { outcome: 'ended', exit: await exitBattle() };
+    }
+    // A win or loss sends the script to the top; a party revived after a hold
+    // fights on from its line.
+    if (runMode === 'script' && !result.revived
       && (result.won || result.defeated || result.stalled === 'can_action-false')) {
       control.pointer = 0;
       overlay.refresh();
-    }
-    if (result.won) result.post = await finishBattle('win', questType);
-    else if (result.defeated) result.post = await finishBattle('defeat', questType);
-    else if (result.stalled === 'can_action-false' && CONFIG.exitOnFinish) {
-      // The server refuses further action and no stage is left: the battle IS
-      // over, the `win` command just never showed up in a scenario. Walk out
-      // rather than re-entering it and collecting rejected requests.
-      result.ended = true;
-      result.post = { outcome: 'ended', exit: await exitBattle() };
     }
 
     console.info('[Kamihime] result', result);
     return result;
   };
 
-  // Battles that reached a terminal outcome. Leaving one can still leave the
-  // scene up for a moment, and a reload keeps the battle id, so without this the
-  // finished battle would be re-entered on the rebuilt scene.
+  // A reload keeps the battle id, so without this a finished battle is
+  // re-entered on the rebuilt scene.
   const settled = new Set();
   const resumes = new Map();
   const errors = new Map();
 
-  // A run that neither won nor lost performed no reload, so the scene token is
-  // unchanged and the re-entry test below would never fire again. Clear the token
-  // so the next poll picks the same scene back up.
+  // No reload happened, so the scene token is unchanged: clear it so the next
+  // poll re-enters.
   const rearm = (battleId, reason) => {
     if (!CONFIG.resumeOnStall) return false;
     const used = resumes.get(battleId) || 0;
@@ -1686,18 +2357,16 @@
     return true;
   };
 
-  // A failed request means the battle may be gone, not merely stuck. Retire it
-  // after a few tries: re-entering a battle that is over re-sends requests the
-  // server rejects, and every rejection pops the client's error dialog.
+  // A failure may mean the battle is gone. Retire after a few tries: each
+  // rejected request pops the client's error dialog.
   const noteFailure = (battleId, reason) => {
     const count = (errors.get(battleId) || 0) + 1;
     errors.set(battleId, count);
     if (count >= CONFIG.maxErrorsPerBattle) {
       settled.add(battleId);
       console.warn('[Kamihime] retiring battle', battleId, `after ${count} failures:`, reason);
-      // 'error' and not 'retired': the hoster reads this status as a terminal
-      // outcome and walks the battle out, where an unknown one leaves it waiting
-      // for a fight that is never resumed.
+      // 'error', not 'retired': the hoster treats 'error' as terminal and walks
+      // out; an unknown status leaves it waiting forever.
       return 'error';
     }
     return rearm(battleId, reason) ? 'resuming' : 'stalled';
@@ -1705,22 +2374,17 @@
 
   // ----------------------------------------------------------- recorder --
   //
-  // REC turns a battle played by hand into a script in the panel's format (one
-  // `# === T<n> ===` block per turn, ending in `end auto`). Every manual tap goes
-  // through the same kh.Api.InABattles methods this script calls (checked live
-  // for the ability priority script's macro recorder: the call counts match the
-  // network log one for one), so wrapping the prototype sees all of them. Lines
-  // come from successful responses only. Recording switches the panel to Off so
-  // the bot's own requests stay out of it; the previous mode comes back on stop.
-  //
-  // Positions are taken from the request itself (the client sends chara_pos
-  // 0-based, see data/fight_api_calls_*.json), so a recording replays on the
-  // same party in the same order. A member target that carries no position is
-  // looked up by id in the last party the server reported.
+  // REC turns a hand-played battle into a script (`# === T<n> ===` per turn,
+  // ending in `end auto`). Manual taps go through the same kh.Api.InABattles
+  // methods (checked live: call counts match the network log), so wrapping the
+  // prototype sees them all. Successful responses only. REC switches the panel
+  // to Off so the bot's requests stay out; the mode comes back on stop.
+  // Positions come from the request (chara_pos, 0-based); a member target
+  // without one is looked up by id.
   const currentBattleId = () => {
     try { return activeScene()?.getBattleId?.() ?? null; } catch (_) { return null; }
   };
-  // The recording belongs to the first battle it sees; anything else is ignored.
+  // The recording belongs to the first battle it sees.
   const recording = () => {
     if (!rec.armed) return false;
     const id = currentBattleId();
@@ -1736,7 +2400,6 @@
     }
     return promise;
   };
-  // Same reading as runBattle's stageNo/stageMax.
   const stageOf = (body) => {
     const stage = body?.stage;
     if (stage == null || typeof stage !== 'object') return null;
@@ -1744,10 +2407,23 @@
     const max = Number(stage.max ?? stage.max_number ?? stage.total ?? stage.last);
     return Number.isFinite(current) && Number.isFinite(max) ? { current, max } : null;
   };
+  // A death or swap is noted under the line that caused it: on a replay where
+  // it didn't happen, later P<n> point at someone else.
   const noteBody = (body) => {
     const members = body?.status?.party_members;
     if (Array.isArray(members)) {
-      rec.roster = members.map((m) => (m ? { id: m.id, isJob: Boolean(m.is_job) } : null));
+      const next = members.map((m) => (m
+        ? { id: m.id, isJob: Boolean(m.is_job), name: m.name, alive: Number(m.hp) > 0 } : null));
+      next.forEach((member, pos) => {
+        const before = rec.roster[pos];
+        if (!member || !before) return;
+        if (before.id !== member.id) {
+          rec.notes.push(`# P${pos + 1} ${shortName(before.name)} -> ${shortName(member.name)}`);
+        } else if (before.alive && !member.alive) {
+          rec.notes.push(`# P${pos + 1} ${shortName(member.name)} đã chết`);
+        }
+      });
+      rec.roster = next;
     }
     const stage = stageOf(body);
     if (stage) rec.stage = stage;
@@ -1759,7 +2435,9 @@
     rec.header = {
       enemies: (body.enemy || []).map((e) => e?.name).filter(Boolean),
       team: members.map((m, pos) => (m
-        ? `P${pos + 1} ${shortName(m.name)}${m.is_job ? ' (job)' : ''}` : null)).filter(Boolean)
+        ? `P${pos + 1} ${shortName(m.name)}${m.is_job ? ' (Soul)' : ''}` : null)).filter(Boolean),
+      // Every position but the Soul's, reserves included.
+      ids: members.map((m, pos) => (m && !m.is_job ? `P${pos + 1} ${m.id}` : null)).filter(Boolean)
     };
   };
   const posOf = (who) => {
@@ -1774,16 +2452,16 @@
     rec.turn += 1;
     rec.turnOpen = false;
   };
-  const addLine = (text, body, { action = true, endsTurn = false } = {}) => {
+  const addLine = (text, body, { action = true, endsTurn = false, lead = [] } = {}) => {
     if (!rec.turnOpen) {
       rec.lines.push(`# === T${rec.turn} ===`);
       rec.turnOpen = true;
     }
-    rec.lines.push(text);
+    rec.lines.push(...lead, text, ...rec.notes.splice(0));
     if (action) rec.actions += 1;
     if (endsTurn) closeTurn();
     if (scenarioOf(body).includes('win')) {
-      // `win` closes every stage, not only the last one (see settleWin).
+      // `win` closes every stage, not only the last.
       if (rec.stage && rec.stage.current < rec.stage.max) {
         rec.lines.push(`# --- stage ${rec.stage.current}/${rec.stage.max} clear ---`);
         if (rec.turnOpen) closeTurn();
@@ -1802,8 +2480,8 @@
     const proto = hasGame() ? kh.Api?.InABattles?.prototype : null;
     if (!proto) return false;
     recorderInstalled = true;
-    // Own flag: the priority script's macro recorder marks the prototype with
-    // __khRecorder, and the two must not take each other for installed.
+    // Own flag: the priority script's recorder marks the prototype
+    // __khRecorder.
     if (proto.__khScriptRecorder) return true;
     proto.__khScriptRecorder = true;
     const wrap = (name, after) => {
@@ -1816,8 +2494,11 @@
       };
     };
     wrap('getStart', (_args, body) => noteStart(body));
-    // (questType, caster {isJob,id,pos}, slot, enemyTarget, memberTarget|null, ...)
+    // (questType, caster, slot, enemyTarget, memberTarget). Only responses with
+    // a scenario count as played.
     wrap('postAbilityJson', ([, caster, slot, , member], body) => {
+      if (!Array.isArray(body?.scenario)) return;
+      const rosterBefore = rec.roster.slice();
       noteBody(body);
       const pos = posOf(caster);
       if (pos == null) {
@@ -1830,21 +2511,41 @@
         const target = posOf(member);
         text += target == null ? `  # mục tiêu id ${member.id} không rõ vị trí` : ` > P${target + 1}`;
       }
-      addLine(text, body);
+      // A swap shows only in the newcomer's first cast; its note goes above.
+      const lead = [];
+      const was = rosterBefore[pos]?.id;
+      if (was != null && Number(was) !== Number(caster?.id)) {
+        const at = rec.notes.findIndex((note) => note.startsWith(`# P${pos + 1} `) && note.includes(' -> '));
+        if (at >= 0) lead.push(...rec.notes.splice(at, 1));
+      }
+      addLine(text, body, { lead });
     });
-    // (questType, summonPos, ...)
     wrap('postAttackSummonJson', ([, pos], body) => {
+      if (!Array.isArray(body?.scenario)) return;
       noteBody(body);
       addLine(`U${Number(pos) + 1}`, body);
     });
-    // (questType, itemName e.g. 'cure-medic', arg). The script format has no
-    // item line, so it goes in as a comment to redo by hand.
-    wrap('postUseItem', ([, item], body) => {
+    // (questType, itemName, charaPos). charaPos: Potion only.
+    wrap('postUseItem', ([, item, charaPos], body) => {
       noteBody(body);
-      addLine(`# item ${item}: script không tự dùng item`, body, { action: false });
+      const code = itemCode(item);
+      if (!code) {
+        addLine(`# item ${item}: script không có lệnh cho item này`, body, { action: false });
+        return;
+      }
+      const target = Number(charaPos);
+      addLine(`item ${code}${ITEM_BY_CODE[code].single && Number.isInteger(target) ? ` > P${target + 1}` : ''}`,
+        body);
     });
-    // (questType, burstEnabled, target). Plain `attack` when the burst matches
-    // CONFIG.forceBurst, as a script written by hand would have it.
+    // (questType, stampId); negative = no_update_history. cure_item_status when
+    // the stamp earned an item.
+    wrap('postStamp', ([, id], body) => {
+      const stampId = Math.abs(Number(body?.stamp_id ?? id));
+      if (!Number.isFinite(stampId) || stampId < 1) return;
+      const items = cureText(body?.cure_item_status?.cure_items);
+      addLine(`stamp ${stampId}${items ? `  # ${body?.message?.line_2_action || 'thuốc'}: ${items}` : ''}`, body);
+    });
+    // (questType, burst, target). Plain `attack` when burst matches forceBurst.
     wrap('postAttack', ([, burst], body) => {
       noteBody(body);
       const on = Boolean(burst);
@@ -1855,17 +2556,22 @@
   };
 
   const startRecording = () => {
+    // REC needs Off and a battle played by hand; the loop keeps Auto on.
+    if (loopHooks.running()) {
+      logLine('REC: quest loop đang chạy, Stop loop trước');
+      return;
+    }
     if (!installRecorder()) {
       logLine('REC: game chưa load xong');
       return;
     }
     Object.assign(rec, {
       armed: true, battleId: null, header: null, stage: null, roster: [], lines: [],
-      actions: 0, turn: 1, turnOpen: false, prevMode: control.mode, flash: null
+      actions: 0, turn: 1, turnOpen: false, prevMode: control.mode, flash: null, notes: [],
+      missing: 0
     });
     setMode('off', { persist: false });
-    // Already in the battle: pull the header and party now instead of waiting
-    // for the client's next /start.
+    // Already in the battle: read header and party now.
     const scene = activeScene();
     if (scene && recording()) {
       try {
@@ -1888,8 +2594,9 @@
       const lines = rec.lines.slice();
       while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
       const text = [
-        `# ${name} (${reason === 'win' ? 'thắng' : 'dừng tay'})`,
+        `# ${name} (${{ win: 'thắng', left: 'rời trận' }[reason] || 'dừng tay'})`,
         ...(rec.header?.team?.length ? [`# party: ${rec.header.team.join(', ')}`] : []),
+        ...(rec.header?.ids?.length ? [`party ${rec.header.ids.join(' ')}`] : []),
         '', ...lines, 'end auto', ''
       ].join('\n');
       const all = loadRecordings();
@@ -1904,13 +2611,13 @@
       rec.flash = 'EMPTY';
       logLine(`REC dừng, không có gì để lưu${rec.header ? '' : ' (chưa thấy trận nào)'}`);
     }
-    // The battle was fought by hand; the bot has no business re-entering it.
-    // A win settles it, and a stop keeps the restored mode off the scene on
-    // screen until it reloads (Resume / Từ đầu or a mode switch re-arms it).
+    // Hand-played battle: the bot stays out. A win settles it; a stop keeps the
+    // restored mode off it until a reload (or Resume / Từ đầu / a mode switch).
     if (reason === 'win' && rec.battleId != null) settled.add(rec.battleId);
     if (control.mode === 'off' && rec.prevMode && rec.prevMode !== 'off') {
       setMode(rec.prevMode, { persist: false });
-      if (activeScene()) self.lastSceneToken = sceneToken();
+      // Not after 'left': what's on screen now is another battle.
+      if (reason !== 'left' && activeScene()) self.lastSceneToken = sceneToken();
     }
     overlay.refresh();
     setTimeout(() => { rec.flash = null; overlay.refresh(); }, 2500);
@@ -1920,11 +2627,897 @@
     if (rec.armed) stopRecording('stopped'); else startRecording();
   }
 
-  // Console handles: khAbility.exit() walks the current battle out by hand,
-  // khAbility.buttons() lists what this script can see to press, khAbility.party()
-  // prints every character and ability slot of the current battle,
-  // khAbility.record.start() / .stop() / .list() drive the recorder.
+  // ---------------------------------------------------------- quest loop --
+  //
+  // Re-runs one quest until Stop through the real screens (result -> Retry ->
+  // supporter -> Go to Quest -> battle); battles are fought by this script, in
+  // Auto. Folded in from kamihime_quest_loop.user.js 1.1.0 (port of elem.py),
+  // own scope, Quest loop tab. Reads `self` as the hoster reads
+  // __kamihimeAbilityPriority. The one place btn_retry is pressed on purpose
+  // (result screen, off battle). pressCapped, not pressWidget: presses are
+  // capped per node.
+  const questLoop = (() => {
+    // Shared flag with the standalone and the panel: first loaded owns the
+    // screens.
+    const disabled = !!window.__khQuestLoopInstalled;
+    window.__khQuestLoopInstalled = true;
+
+    const LOOP_CONFIG = {
+      // One screen action per tick, like elem.py.
+      tickMs: 700,
+      // A widget pressed while its popup animates in swallows the touch.
+      stepDelayMs: 900,
+      // Result screens return the same node every tick until done animating.
+      maxPressesPerWidget: 3,
+      // Support row: 0 = own support (no friend-request popup after). elem.py
+      // took 1.
+      supporterIndex: 0,
+      // 0 = until Stop. Set from the panel's Runs input at Start.
+      maxRuns: 0,
+      // Defeats in a row before stopping (0 = never), so a losing team doesn't
+      // burn AP all night.
+      maxDefeatStreak: 3,
+      // Refill via the "Not enough AP!" popup: Half Elixir (item_id 7) only, as
+      // the hoster.
+      refillAp: true,
+      refillItemIds: [7],
+      // Per Start press; running out stops the loop.
+      maxRefills: 1000,
+      // After a battle, how long scene-level advance buttons may be pressed
+      // outside popups; otherwise an idle menu would be pressed blind.
+      rewardWindowMs: 60000,
+      // Battle scene still up this long after the outcome: press next/OK from
+      // here.
+      exitGraceMs: 20000,
+      // How long the result screen waits for the outcome before Retry. It lands
+      // a few seconds after (recorded: Retry 1:11:21, win 1:11:23), and the
+      // defeat streak needs it.
+      outcomeWaitMs: 10000,
+      // Result screen up, with nothing pressed, this long before Retry; then at
+      // most one Retry per retryRepressMs. Pressed on sight, and again every 1.6s
+      // while a navigation was slow, the loop hit an error every 20-30 runs.
+      retryDelayMs: 3000,
+      retryRepressMs: 10000,
+      // On the result route with no Retry drawn this long: navigate where Retry
+      // goes.
+      resultFallbackMs: 12000,
+      // Nothing to press this long off battle: navigate back to the setup
+      // screen.
+      stallMs: 30000,
+      resumeAfterReload: true
+    };
+
+    // Same keys as the standalone, so Runs and an interrupted run carry over.
+    // RUN_KEY: runs done so far, so a resume keeps counting.
+    const RUN_KEY = 'khQuestLoop.running';
+    const MAX_RUNS_KEY = 'khQuestLoop.maxRuns';
+
+    const loopState = {
+      running: false, abort: false, phase: 'idle', busy: false,
+      runs: 0, wins: 0, defeats: 0, defeatStreak: 0, refillsLeft: 0,
+      stopReason: null, ap: '--',
+      maxRunsSetting: (() => {
+        const saved = Number(store.get(MAX_RUNS_KEY));
+        return Number.isInteger(saved) && saved > 0 ? saved : 0;
+      })()
+    };
+    const els = {};
+
+    // ------------------------------------------------------------- helpers --
+
+    const apiReady = () => {
+      try {
+        return typeof kh !== 'undefined' && !!kh.createInstance('apiABattles')
+          && !!kh.createInstance('apiAQuests');
+      } catch (_) { return false; }
+    };
+    const questPoints = async () => unwrap(await kh.createInstance('apiABattles')
+      ._http.get({ url: '/a_players/me/quest_points' }))?.quest_points || {};
+
+    const runningScene = () => (typeof cc !== 'undefined' ? cc.director.getRunningScene() : null);
+    // Not activeScene(): the result screen answers getBattleId() too, and must
+    // read as off battle here. Route first, as the hoster: in a window without
+    // focus its buttons were still undrawn 10 min on (recorded).
+    const screenBattleId = () => {
+      const s = runningScene();
+      const id = s && typeof s.getBattleId === 'function' ? s.getBattleId() : null;
+      return id != null && (onResultRoute() || onResultScreen()) ? null : id;
+    };
+    // As the hoster: lastBattleId moves at engage but `result` only when the
+    // fight returns, so while busy `result` may be the previous battle's.
+    const ABILITY_BUSY = ['running', 'dry-run', 'resuming', 'waiting-for-battle', 'holding'];
+
+    const battleOutcome = (battleId) => {
+      if (String(self.lastBattleId) !== String(battleId)) return null;
+      if (self.status === 'error') return 'error';
+      if (!self.status || ABILITY_BUSY.includes(self.status)) return null;
+      if (self.status === 'stalled') return 'stalled';
+      const res = self.result;
+      if (!res) return null;
+      if (res.won) return 'win';
+      if (res.defeated) return 'defeat';
+      if (res.aborted) return 'aborted';
+      return self.status === 'complete' ? 'complete' : null;
+    };
+
+    // ----------------------------------------------------- start / routing --
+
+    // The client makes /start, so this is the only way to see a run start or a
+    // has_quest_in_progress refusal. apiAQuests is rebuilt per navigation:
+    // re-armed every tick.
+    const lastStart = { seq: 0, seen: 0, questId: null, body: null };
+
+    function watchQuestStarts() {
+      const http = kh.createInstance('apiAQuests')._http;
+      if (http.__khLoopStartWatch) return;
+      http.__khLoopStartWatch = true;
+      const post = http.post.bind(http);
+      http.post = function (req, mode) {
+        const url = typeof req === 'string' ? req : req?.url;
+        const match = typeof url === 'string' && url.match(/^\/a_quests\/(\d+)\/start$/);
+        const out = post(req, mode);
+        if (match) {
+          const questId = Number(match[1]);
+          Promise.resolve(out).then((res) => {
+            lastStart.questId = questId;
+            lastStart.body = unwrap(res);
+            lastStart.seq += 1;
+          }, () => {});
+        }
+        return out;
+      };
+    }
+
+    // Params of the last navigation to q_002, the way back when there's no
+    // Retry. Hooked on the router prototype: the instance may be rebuilt.
+    let setupParams = null;
+
+    function watchRouter() {
+      const router = kh.createInstance('router');
+      const proto = router && Object.getPrototypeOf(router);
+      if (!proto || typeof proto.navigate !== 'function' || proto.__khLoopRouteWatch) return;
+      proto.__khLoopRouteWatch = true;
+      const navigate = proto.navigate;
+      proto.navigate = function (route, params, ...rest) {
+        try {
+          if (route === 'quest/q_002' && params?.q_002?.quest_id != null) {
+            setupParams = Object.assign({}, params.q_002);
+          }
+        } catch (_) { /* never break the client's navigation */ }
+        return navigate.call(this, route, params, ...rest);
+      };
+    }
+
+    // Recorded live: scene.routerParams is what Retry navigates with, plus a
+    // `bgm` block the scene adds (dropped to match the client).
+    const setupParamsFromScene = () => {
+      const p = runningScene()?.routerParams;
+      if (!p || p.quest_id == null) return null;
+      const out = Object.assign({}, p);
+      delete out.bgm;
+      return out;
+    };
+
+    const navigateToSetup = (params) =>
+      kh.createInstance('router').navigate('quest/q_002', { q_002: params });
+
+    // ----------------------------------------------------- cocos widgets --
+
+    const findVisibleWidget = (name, root) => {
+      let hit = null;
+      const walk = (node) => {
+        if (!node || hit) return;
+        if (node._name === name && visibleChain(node)) { hit = node; return; }
+        (node.getChildren?.() || []).forEach(walk);
+      };
+      walk(root || runningScene());
+      return hit;
+    };
+
+    const enabled = (node) => (node?.isEnabled ? node.isEnabled() !== false : true);
+
+    // Counted per node: a screen that moved on has new nodes, so the cap
+    // resets; a stuck one stops being hammered.
+    const pressCounts = new WeakMap();
+    const underCap = (node) => (pressCounts.get(node) || 0) < LOOP_CONFIG.maxPressesPerWidget;
+
+    const pressCapped = (target, root) => {
+      const w = typeof target === 'string' ? findVisibleWidget(target, root) : target;
+      if (!w || !underCap(w)) return false;
+      const ok = pressWidget(w);
+      if (ok) pressCounts.set(w, (pressCounts.get(w) || 0) + 1);
+      return ok;
+    };
+
+    const popupLayerNode = () => {
+      const scene = runningScene();
+      if (!scene) return null;
+      if (scene.popupLayer) return scene.popupLayer;
+      if (scene._popupLayer) return scene._popupLayer;
+      let hit = null;
+      const walk = (node, depth) => {
+        if (!node || hit || depth > 4) return;
+        if (node._name === 'popupLayer') { hit = node; return; }
+        (node.getChildren?.() || []).forEach((c) => walk(c, depth + 1));
+      };
+      walk(scene, 0);
+      return hit;
+    };
+
+    const visiblePopupNodes = () =>
+      (popupLayerNode()?.getChildren?.() || []).filter((n) => visibleChain(n));
+
+    const popupButtons = (root) => {
+      const out = [];
+      const walk = (node) => {
+        if (!node) return;
+        const name = node._name;
+        if (typeof name === 'string' && name.startsWith('btn_') && visibleChain(node)) {
+          out.push({ name, node, enabled: enabled(node) });
+        }
+        (node.getChildren?.() || []).forEach(walk);
+      };
+      walk(root);
+      return out;
+    };
+
+    const nodeTexts = (root) => {
+      const out = [];
+      const walk = (node) => {
+        if (!node || !visibleChain(node)) return;
+        if (typeof node.getString === 'function') {
+          const s = String(node.getString() || '').trim();
+          if (s) out.push(s);
+        }
+        (node.getChildren?.() || []).forEach(walk);
+      };
+      walk(root);
+      return out;
+    };
+
+    // Each distinct popup logged once, to name unknown ones.
+    const seenPopups = new Set();
+    const notePopups = () => {
+      for (const popup of visiblePopupNodes()) {
+        const buttons = popupButtons(popup).map((b) => b.name).join(', ');
+        const key = `${popup._name || '(unnamed)'}|${buttons}`;
+        if (seenPopups.has(key)) continue;
+        seenPopups.add(key);
+        loopLog(`  popup: ${popup._name || '(unnamed)'} [${buttons}] "${nodeTexts(popup).join(' ').slice(0, 80)}"`);
+      }
+    };
+
+    // -------------------------------------------------------- screen steps --
+
+    // From the hoster's table. elem.py's challenge.png is the quest start
+    // confirmation (Cancel / Challenge).
+    const CONFIRM_POPUPS = [
+      { name: 'q_raid_start_check_multiple', buttons: ['btn_challenge', 'btn_red'] },
+      { name: 'com_raid_start_check', buttons: ['btn_challenge', 'btn_red'] },
+      { name: 'ra_need_item', buttons: ['btn_challenge', 'btn_red'] },
+      { name: 'q_multi_start', buttons: ['btn_blue', 'btn_ok'] }
+    ];
+    // Allow list, then deny list: popupLayer also holds the battle menu
+    // (btn_withdrawal / btn_restart retire the quest).
+    const GENERIC_CONFIRM_ORDER = [
+      'btn_blue', 'btn_ok', 'btn_challenge', 'btn_red',
+      'btn_yes', 'btn_decide', 'btn_execute'
+    ];
+
+    const pressStartConfirm = () => {
+      // Attribute-resistance caution, found by its element_belt (the node is
+      // named `default`). Confirms on btn_ok.
+      const belt = findVisibleWidget('element_belt');
+      const caution = belt?.getParent?.();
+      if (caution && pressCapped('btn_ok', caution)) return 'element-resistance-caution/btn_ok';
+
+      for (const entry of CONFIRM_POPUPS) {
+        const popup = findVisibleWidget(entry.name);
+        if (!popup) continue;
+        for (const button of entry.buttons) {
+          if (pressCapped(button, popup)) return `${entry.name}/${button}`;
+        }
+      }
+      for (const popup of visiblePopupNodes()) {
+        const buttons = popupButtons(popup)
+          .filter((b) => b.enabled && GENERIC_CONFIRM_ORDER.includes(b.name) && !NEVER_PRESS.test(b.name))
+          .sort((x, y) => GENERIC_CONFIRM_ORDER.indexOf(x.name) - GENERIC_CONFIRM_ORDER.indexOf(y.name));
+        for (const button of buttons) {
+          if (pressCapped(button.node)) return `${popup._name || '?'}/${button.name}`;
+        }
+      }
+      return null;
+    };
+
+    // "Not enough AP!", recorded live: a quantity pulldown per item and one
+    // blue_btn spending the selection, so it's read first. Then "Item used"
+    // with a lone blue_btn. elem.py's refill -> use -> OK.
+    const popupBaseOf = (node) => {
+      for (let n = node; n; n = n.getParent?.()) if (n._name === 'popup_base') return n;
+      return null;
+    };
+    const worldPos = (node) => {
+      try { return node.convertToWorldSpaceAR(cc.p(0, 0)); } catch (_) { return null; }
+    };
+    const dist = (a, b) => (a && b ? Math.hypot(a.x - b.x, a.y - b.y) : null);
+
+    // Names don't say which pulldown is which item: pair each with the nearest
+    // label in 2D. Pairing on y alone tied when side by side and credited both
+    // to Elixir (recorded: refill declined). Undecided: tree order, Elixir
+    // first.
+    const apPopupAmounts = (popup) => {
+      const elixir = findVisibleWidget('comp_recovery_label', popup);
+      const half = findVisibleWidget('harf_recovery_label', popup);
+      const ep = elixir && worldPos(elixir);
+      const hp = half && worldPos(half);
+      const panels = [];
+      for (let i = 0; i < 4; i += 1) {
+        const panel = findVisibleWidget(`group_panel_${i}`, popup);
+        if (!panel) continue;
+        const label = findVisibleWidget('amount_label', panel);
+        const value = Number(String(label?.getString?.() ?? '').trim());
+        if (!Number.isFinite(value)) continue;
+        const at = worldPos(label || panel);
+        const de = dist(at, ep);
+        const dh = dist(at, hp);
+        let item = null;
+        if (de != null && dh != null && de !== dh) item = de < dh ? 'elixir' : 'half';
+        else if (!half && elixir) item = 'elixir';
+        else if (!elixir && half) item = 'half';
+        panels.push({ value, item });
+      }
+      const items = panels.map((p) => p.item);
+      if (panels.length === 2 && (items.includes(null) || items[0] === items[1])) {
+        panels[0].item = 'elixir';
+        panels[1].item = 'half';
+      }
+      const amounts = { elixir: 0, half: 0 };
+      for (const p of panels) amounts[p.item ?? 'elixir'] += p.value;
+      return amounts;
+    };
+
+    const pressApPopup = () => {
+      const marker = findVisibleWidget('harf_recovery_label') || findVisibleWidget('comp_recovery_label');
+      const popup = marker && popupBaseOf(marker);
+      if (popup) {
+        const { elixir, half } = apPopupAmounts(popup);
+        const picked = `Elixir x${elixir}, Half Elixir x${half}`;
+        const why = !LOOP_CONFIG.refillAp ? 'refill off'
+          : elixir > 0 ? `Elixir pre-selected (${picked})`
+            : half < 1 || !LOOP_CONFIG.refillItemIds.includes(7) ? `no Half Elixir selected (${picked})`
+              : half > loopState.refillsLeft ? `refill budget spent (${picked})` : null;
+        if (why) {
+          pressCapped('black_btn', popup);
+          return { action: 'declined', detail: why };
+        }
+        if (!pressCapped('blue_btn', popup)) return null;
+        loopState.refillsLeft -= half;
+        return { action: 'refilled', detail: `${picked}, ${loopState.refillsLeft} refill(s) left` };
+      }
+      return null;
+    };
+
+    // Lone blue_btn in a popup_base ("Item used", MVP/result): safe to press.
+    // elem.py's OK.png.
+    const pressAckPopup = () => {
+      for (const popup of visiblePopupNodes()) {
+        const base = findVisibleWidget('popup_base', popup);
+        const row = base && findVisibleWidget('btn_node', base);
+        if (!row) continue;
+        const buttons = (row.getChildren?.() || []).filter((n) => visibleChain(n));
+        if (buttons.length !== 1 || buttons[0]._name !== 'blue_btn') continue;
+        const title = String(findVisibleWidget('title_label', base)?.getString?.() ?? '').trim();
+        if (pressCapped(buttons[0])) return `${title || 'popup'}/blue_btn`;
+      }
+      return null;
+    };
+
+    // ADVANCE_BUTTONS only. Popups first, the scene only inside the reward
+    // window.
+    const pressAdvanceCapped = (includeScene) => {
+      const roots = visiblePopupNodes();
+      if (includeScene) roots.push(runningScene());
+      for (const root of roots) {
+        const buttons = popupButtons(root)
+          .filter((b) => b.enabled && ADVANCE_BUTTONS.includes(b.name) && !NEVER_PRESS.test(b.name))
+          .sort((x, y) => ADVANCE_BUTTONS.indexOf(x.name) - ADVANCE_BUTTONS.indexOf(y.name));
+        for (const b of buttons) {
+          if (pressCapped(b.node)) return `${root?._name || 'scene'}/${b.name}`;
+        }
+      }
+      return null;
+    };
+
+    // The one place btn_retry is pressed on purpose: the result screen's Retry
+    // (elem.py's retry.png). Only looked for off a battle scene, never in the
+    // battle menu.
+    // Keyed on the node: a new result screen builds a new one.
+    let retryWatch = null;   // { node, seenAt, pressedAt }
+
+    // 'wait' while the screen settles or a press is still navigating.
+    const pressRetry = () => {
+      const w = findVisibleWidget('btn_retry');
+      if (!w || !enabled(w)) return null;
+      const now = Date.now();
+      if (retryWatch?.node !== w) retryWatch = { node: w, seenAt: now, pressedAt: 0 };
+      if (now - Math.max(retryWatch.seenAt, lastActionAt) < LOOP_CONFIG.retryDelayMs) return 'wait';
+      if (now - retryWatch.pressedAt < LOOP_CONFIG.retryRepressMs) return 'wait';
+      if (!pressCapped(w)) return null;
+      retryWatch.pressedAt = now;
+      return 'btn_retry';
+    };
+
+    // Result route, Retry not drawn: its reveal crawls without focus.
+    let resultSince = 0;
+    const retryByRoute = () => {
+      if (!onResultRoute()) { resultSince = 0; return null; }
+      const now = Date.now();
+      if (!resultSince) resultSince = now;
+      if (now - Math.max(resultSince, lastActionAt) < LOOP_CONFIG.resultFallbackMs) return 'wait';
+      const params = setupParams || setupParamsFromScene();
+      if (!params) return null;
+      navigateToSetup(params);
+      resultSince = now;
+      return 'no Retry drawn: navigate to setup';
+    };
+
+    const onSetupScreen = () =>
+      typeof runningScene()?._delegate?._touchSupportSummonPanel === 'function';
+
+    const supporterPanels = () => {
+      const controller = runningScene()?._delegate?._getSupporterListController?.();
+      const inner = controller?._scrollContentNode?.getInnerContainer?.();
+      const panels = (inner?.getChildren?.() || []).filter((n) => {
+        try { return !!n.getUserData?.()?.summon_info; } catch (_) { return false; }
+      });
+      return { controller, panels };
+    };
+
+    // Setup screen, one step per tick (elem.py's eido_pick -> eido_choose ->
+    // go_to_quest). Touching a supporter row is the client's own sequence:
+    //   delegate.supportSummonTabElementType = listController.getSeletedTabIndex()
+    //   delegate._touchSupportSummonPanel(row, row.getUserData())
+    // which opens party_change with the remembered party; btn_blue = Go to Quest.
+    const setupTouched = new Set();
+
+    const setupStep = () => {
+      const scene = runningScene();
+      const delegate = scene?._delegate;
+      const party = findVisibleWidget('party_change');
+      if (party) return pressCapped('btn_blue', party) ? 'party_change/btn_blue (Go to Quest)' : null;
+
+      const key = scene?.__instanceId ?? scene;
+      if (setupTouched.has(key)) return null;
+      const { controller, panels } = supporterPanels();
+      if (!panels.length) return null;
+      const panel = panels[LOOP_CONFIG.supporterIndex] || panels[0];
+      delegate.supportSummonTabElementType = controller.getSeletedTabIndex();
+      delegate._touchSupportSummonPanel(panel, panel.getUserData());
+      setupTouched.add(key);
+      const name = panel.getUserData()?.summon_info?.name;
+      return `supporter row ${panels.indexOf(panel)}${name ? ` (${name})` : ''}`;
+    };
+
+    // ---------------------------------------------------------------- loop --
+
+    const counted = new Set();
+    let battleSeen = null;       // { id, outcomeAt }
+    // The main loop flips to 'complete' only after its own walk-out, when the
+    // scene is usually gone, so the outcome is mostly read from here.
+    let lastBattleId = null;
+    let lastBattleEndAt = 0;
+    let lastActionAt = 0;
+    let stallLogged = false;
+
+    function noteQuestStart() {
+      if (lastStart.seq === lastStart.seen) return;
+      lastStart.seen = lastStart.seq;
+      const refused = lastStart.body?.cannot_progress_info;
+      if (refused) {
+        // has_quest_in_progress: the client walks into the open quest's battle,
+        // which is fought out as usual.
+        loopLog(`  start refused: ${refused.data?.reason || refused.type}`, 'err');
+        return;
+      }
+      loopState.runs += 1;
+      if (loopState.running) store.set(RUN_KEY, String(loopState.runs));
+      loopLog(`run ${loopState.runs}: quest ${lastStart.questId} -> battle ${lastStart.body?.next_info?.id ?? '?'}`);
+      renderStats();
+    }
+
+    function recordOutcome(battleId) {
+      const outcome = battleOutcome(battleId);
+      if (!outcome || counted.has(String(battleId))) return outcome;
+      counted.add(String(battleId));
+      if (outcome === 'win') { loopState.wins += 1; loopState.defeatStreak = 0; }
+      else if (outcome === 'defeat') { loopState.defeats += 1; loopState.defeatStreak += 1; }
+      loopLog(`  battle ${battleId}: ${outcome}`, outcome === 'defeat' ? 'err' : '');
+      renderStats();
+      return outcome;
+    }
+
+    // Story (main) and daily quests fight with no wait between abilities: set on
+    // the ability script's live CONFIG per battle, put back on any other battle
+    // and on stop. The descriptor is kept, so a Leecher getter survives.
+    const FAST_QUEST_TYPES = ['main', 'daily'];
+    let abilityDelaySaved = null;   // { cfg, desc }
+    const setFastAbility = (on) => {
+      const cfg = self.config;
+      if (on && cfg && !abilityDelaySaved) {
+        abilityDelaySaved = { cfg, desc: Object.getOwnPropertyDescriptor(cfg, 'abilityDelayMs') };
+        Object.defineProperty(cfg, 'abilityDelayMs', {
+          configurable: true, enumerable: true, writable: true, value: 0
+        });
+        loopLog('  ability delay: 0 (story/daily quest)');
+      } else if (!on && abilityDelaySaved) {
+        Object.defineProperty(abilityDelaySaved.cfg, 'abilityDelayMs', abilityDelaySaved.desc);
+        abilityDelaySaved = null;
+        loopLog('  ability delay restored');
+      }
+    };
+
+    // The main loop fights and walks out; this records the outcome and presses
+    // next/OK if the scene outstays exitGraceMs.
+    function battleStep(battleId) {
+      if (battleSeen?.id !== battleId) {
+        battleSeen = { id: battleId, outcomeAt: null };
+        lastBattleId = battleId;
+        setPhase(`battle ${battleId}`, true);
+        setFastAbility(FAST_QUEST_TYPES.includes(runningScene()?.getQuestType?.()));
+      }
+      const outcome = recordOutcome(battleId);
+      if (!outcome) {
+        if (String(self.lastBattleId) === String(battleId) && self.status === 'holding') {
+          setPhase(`battle ${battleId}: party down, holding for the raid to end`, true);
+        }
+        return null;
+      }
+      if (!battleSeen.outcomeAt) {
+        battleSeen.outcomeAt = Date.now();
+        lastBattleEndAt = Date.now();
+        setPhase(`battle ${battleId}: ${outcome}, leaving`, true);
+      }
+      if (Date.now() - battleSeen.outcomeAt < LOOP_CONFIG.exitGraceMs) return null;
+      // Live raid defeat: pressing would act in the fight. The hold has it.
+      if (self.result?.post?.live) return null;
+      return pressAdvanceCapped(true);
+    }
+
+    function shouldStop() {
+      if (LOOP_CONFIG.maxRuns > 0 && loopState.runs >= LOOP_CONFIG.maxRuns) {
+        return `reached maxRuns (${LOOP_CONFIG.maxRuns})`;
+      }
+      if (LOOP_CONFIG.maxDefeatStreak > 0 && loopState.defeatStreak >= LOOP_CONFIG.maxDefeatStreak) {
+        return `${loopState.defeatStreak} defeats in a row`;
+      }
+      return null;
+    }
+
+    // At most one press per tick.
+    async function tick() {
+      try { watchQuestStarts(); } catch (_) { /* not ready on this screen */ }
+      try { watchRouter(); } catch (_) { /* not ready on this screen */ }
+      noteQuestStart();
+
+      const battleId = screenBattleId();
+      if (battleId != null) return battleStep(battleId);
+      if (battleSeen) {
+        // Just left a battle: open the reward window.
+        battleSeen = null;
+        lastBattleEndAt = Date.now();
+        setPhase('result screens', true);
+      }
+      if (lastBattleId != null && recordOutcome(lastBattleId)) lastBattleId = null;
+
+      notePopups();
+
+      const ap = pressApPopup();
+      if (ap) {
+        loopLog(`  ${ap.action}: ${ap.detail}`, ap.action === 'declined' ? 'err' : '');
+        if (ap.action === 'declined') halt(`out of AP (${ap.detail})`);
+        return true;
+      }
+      const ack = pressAckPopup();
+      if (ack) return ack;
+
+      // Count the last battle's outcome before anything that starts another
+      // run.
+      if (lastBattleId != null
+          && Date.now() - lastBattleEndAt < LOOP_CONFIG.outcomeWaitMs) {
+        setPhase(`waiting for battle ${lastBattleId}'s outcome`, true);
+        return null;
+      }
+      const why = shouldStop();
+      if (why) { halt(why); return null; }
+
+      const confirmed = pressStartConfirm();
+      if (confirmed) return confirmed;
+
+      if (onSetupScreen()) {
+        if (!setupParams) setupParams = setupParamsFromScene();
+        setPhase('setup: supporter / party', true);
+        return setupStep();
+      }
+
+      const retry = pressRetry();
+      // Popups only meanwhile: the result screen's own buttons are left alone.
+      if (retry === 'wait') { setPhase('result: waiting to retry', true); return pressAdvanceCapped(false); }
+      if (retry) { setPhase('result: retry', true); return retry; }
+      const routed = retryByRoute();
+      if (routed === 'wait') { setPhase('result: waiting for Retry', true); return pressAdvanceCapped(false); }
+      if (routed) { setPhase('result: retry', true); return routed; }
+
+      return pressAdvanceCapped(Date.now() - lastBattleEndAt < LOOP_CONFIG.rewardWindowMs);
+    }
+
+    // Go to the setup screen if its params were recorded; else log the screen
+    // once.
+    function onStall() {
+      if (setupParams) {
+        loopLog(`  nothing to press for ${Math.round(LOOP_CONFIG.stallMs / 1000)}s - back to the quest's setup screen`);
+        try { navigateToSetup(setupParams); } catch (err) {
+          loopLog(`  setup navigation failed: ${String(err).slice(0, 120)}`, 'err');
+        }
+        return;
+      }
+      if (stallLogged) return;
+      stallLogged = true;
+      const roots = visiblePopupNodes().concat([runningScene()]);
+      const names = roots.flatMap((r) => popupButtons(r).map((b) => b.name));
+      loopLog(`  stuck: no Retry and no recorded quest. Buttons: ${names.join(', ') || 'none'}`, 'err');
+      loopLog('  open the quest once by hand (its supporter screen), or run khQuestLoop.inspect()', 'err');
+    }
+
+    async function runLoop() {
+      lastActionAt = Date.now();
+      while (!loopState.abort) {
+        let did = null;
+        try { did = await tick(); } catch (err) {
+          loopLog(`  tick failed: ${String(err).slice(0, 160)}`, 'err');
+        }
+        if (loopState.abort) break;
+        if (did) {
+          if (typeof did === 'string') loopLog(`  ${did}`);
+          lastActionAt = Date.now();
+          stallLogged = false;
+          await sleep(LOOP_CONFIG.stepDelayMs);
+        } else if (screenBattleId() != null) {
+          lastActionAt = Date.now();
+        } else if (Date.now() - lastActionAt > LOOP_CONFIG.stallMs) {
+          onStall();
+          lastActionAt = Date.now();
+        }
+        await sleep(LOOP_CONFIG.tickMs);
+      }
+    }
+
+    function halt(reason) {
+      if (loopState.abort) return;
+      loopState.stopReason = reason;
+      loopState.abort = true;
+      store.del(RUN_KEY);
+      loopLog(`stopping: ${reason}`, 'err');
+    }
+
+    // A resume after a reload picks up the count under RUN_KEY.
+    async function startLoop(resume = false) {
+      if (disabled || loopState.running) return;
+      if (!apiReady()) { loopLog('game not ready in this frame', 'err'); return; }
+      if (window.khHost?.state?.running) { loopLog('the raid hoster is running - stop it first', 'err'); return; }
+      if (rec.armed) { loopLog('REC is on - stop it first', 'err'); return; }
+      // Auto only: a script pauses on anything unexpected (stalling the loop),
+      // Off leaves battles to the player. setMode refuses others while running.
+      if (control.mode !== 'auto') {
+        loopLog(`mode ${control.mode} -> auto: the loop fights in Auto only`);
+        setMode('auto');
+      }
+      LOOP_CONFIG.maxRuns = loopState.maxRunsSetting;
+      loopState.running = true;
+      loopState.abort = false;
+      loopState.stopReason = null;
+      loopState.runs = resume ? (Number(store.get(RUN_KEY)) || 0) : 0;
+      loopState.wins = 0;
+      loopState.defeats = 0;
+      loopState.defeatStreak = 0;
+      loopState.refillsLeft = LOOP_CONFIG.refillAp ? LOOP_CONFIG.maxRefills : 0;
+      store.set(RUN_KEY, String(loopState.runs));
+      paint();
+      renderStats();
+      if (!setupParams) setupParams = onSetupScreen() ? setupParamsFromScene() : null;
+      const target = LOOP_CONFIG.maxRuns > 0 ? `${LOOP_CONFIG.maxRuns} run(s)` : 'until Stop';
+      loopLog(`loop started (${target})`);
+      try {
+        await runLoop();
+      } finally {
+        setFastAbility(false);
+        loopState.running = false;
+        setPhase(loopState.stopReason ? `stopped: ${loopState.stopReason}` : 'idle');
+        loopLog(`stopped after ${loopState.runs} run(s): ${loopState.wins} won, ${loopState.defeats} lost`);
+        refreshPoints();
+      }
+    }
+
+    // A battle in progress is still fought out by the main loop.
+    function stopLoop() {
+      if (!loopState.running) return;
+      halt('stopped by you');
+    }
+
+    // ------------------------------------------------------------------ UI --
+
+    // Own log, apart from the Ability tab's; errors marked (one-colour box).
+    const logLines = [];
+    function loopLog(msg, cls = '') {
+      const text = `${new Date().toLocaleTimeString()}  ${cls === 'err' ? '✗ ' : ''}${msg}`;
+      console.log(`[Kamihime loop] ${msg}`);
+      logLines.push(text);
+      while (logLines.length > 200) logLines.shift();
+      if (!els.log) return;
+      els.log.textContent = logLines.join('\n');
+      els.log.scrollTop = els.log.scrollHeight;
+    }
+
+    // Rebuilt with the panel (overlay.ensure()). tabDot: the tab button's dot.
+    function mountUI(box, tabDot) {
+      const label = 'color:#999;';
+      const value = 'color:#eee;font-weight:normal;';
+      els.ap = el('b', value, loopState.ap);
+      els.runs = el('b', value);
+      els.max = el('input', `${FIELD}width:44px;`);
+      els.max.type = 'number';
+      els.max.min = '0';
+      els.max.step = '1';
+      els.max.title = 'Runs to do, 0 = until Stop';
+      els.max.value = String(loopState.maxRunsSetting);
+      // Editable mid-run: shouldStop() reads maxRuns every tick.
+      els.max.addEventListener('change', () => {
+        const n = Math.floor(Number(els.max.value));
+        loopState.maxRunsSetting = Number.isFinite(n) && n > 0 ? n : 0;
+        els.max.value = String(loopState.maxRunsSetting);
+        store.set(MAX_RUNS_KEY, String(loopState.maxRunsSetting));
+        if (loopState.running) {
+          LOOP_CONFIG.maxRuns = loopState.maxRunsSetting;
+          renderStats();
+        }
+      });
+      els.go = el('button', BUTTON);
+      els.go.onclick = () => (loopState.running ? stopLoop() : startLoop());
+      els.copy = el('button', BUTTON, 'Copy log');
+      els.copy.onclick = copyLog;
+      els.phase = el('div', 'flex:1;min-width:0;color:#999;overflow:hidden;'
+        + 'text-overflow:ellipsis;white-space:nowrap;');
+
+      els.log = el('pre', 'margin:0;padding:4px 6px;white-space:pre-wrap;overflow:auto;'
+        + 'flex:1;min-height:60px;max-height:40vh;color:#9cf;');
+      els.log.textContent = logLines.join('\n');
+
+      const head = el('div', 'display:flex;flex-direction:column;gap:4px;padding:4px 6px;'
+        + 'border-bottom:1px solid #444;');
+      const top = el('div', 'display:flex;gap:5px;align-items:center;');
+      top.append(el('span', label, 'AP'), els.ap, el('span', label, 'Runs'), els.runs,
+        el('span', 'flex:1;'), el('span', label, 'runs to do'), els.max, els.go);
+      const bottom = el('div', 'display:flex;gap:5px;align-items:center;');
+      bottom.append(els.phase, els.copy);
+      head.append(top, bottom, el('div', 'color:#777;',
+        'Auto only: Start switches to Auto; Script, Off and REC wait for Stop. 0 runs = until Stop.'));
+      box.replaceChildren(head, els.log);
+      els.dot = tabDot;
+      els.box = box;
+      paint();
+      renderStats();
+    }
+
+    function paint() {
+      if (!els.box) return;
+      els.go.textContent = loopState.running ? 'Stop' : 'Start loop';
+      els.go.style.background = loopState.running ? '#a33' : '#444';
+      els.go.disabled = disabled;
+      els.dot.style.background = !loopState.running ? '#555'
+        : loopState.busy ? '#c84' : '#2a6';
+      els.phase.textContent = loopState.phase;
+      els.phase.title = loopState.phase;
+      els.phase.style.color = loopState.stopReason && !loopState.running ? '#f77' : '#999';
+    }
+
+    function setPhase(text, busy = false) {
+      loopState.phase = text;
+      loopState.busy = busy;
+      paint();
+    }
+
+    function renderStats() {
+      if (!els.box) return;
+      els.runs.textContent = LOOP_CONFIG.maxRuns > 0 && loopState.running
+        ? `${loopState.runs}/${LOOP_CONFIG.maxRuns}` : String(loopState.runs);
+      els.ap.textContent = loopState.ap;
+    }
+
+    async function refreshPoints() {
+      try {
+        const pts = await questPoints();
+        loopState.ap = `${pts.ap ?? '--'}/${pts.max_ap ?? '--'}`;
+        renderStats();
+      } catch (_) { /* cosmetic */ }
+    }
+
+    // The nested cross-origin frame often refuses navigator.clipboard;
+    // execCommand works from a click.
+    async function copyLog() {
+      const text = logLines.join('\n');
+      let ok = false;
+      try { await navigator.clipboard.writeText(text); ok = true; } catch (_) { /* fall back */ }
+      if (!ok) {
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
+        document.body.appendChild(area);
+        area.select();
+        try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+        area.remove();
+      }
+      els.copy.textContent = ok ? `Copied ${logLines.length} lines` : 'Copy failed';
+      setTimeout(() => { els.copy.textContent = 'Copy log'; }, 2000);
+    }
+
+    // Debug: what the screen exposes, hidden templates marked.
+    const inspect = () => {
+      const scene = runningScene();
+      const names = [];
+      const walk = (node, depth) => {
+        if (!node || depth > 6) return;
+        if (node._name) names.push(`${'  '.repeat(depth)}${node._name}${visibleChain(node) ? '' : '  (hidden)'}`);
+        (node.getChildren?.() || []).forEach((c) => walk(c, depth + 1));
+      };
+      walk(scene, 0);
+      return {
+        battleId: screenBattleId(),
+        onSetupScreen: onSetupScreen(),
+        setupParams,
+        popups: visiblePopupNodes().map((p) => ({
+          name: p._name ?? null,
+          buttons: popupButtons(p).map((b) => `${b.name}${b.enabled ? '' : ' (disabled)'}`)
+        })),
+        widgets: names
+      };
+    };
+
+    // ------------------------------------------------------------- startup --
+
+    const api = {
+      start: startLoop, stop: stopLoop, CONFIG: LOOP_CONFIG, state: loopState, inspect, tick,
+      get setupParams() { return setupParams; },
+      set setupParams(p) { setupParams = p; }
+    };
+
+    // Not awaited: runs beside the main loop.
+    const init = async () => {
+      if (disabled) {
+        setPhase('the standalone Quest Loop (or the panel) has the page - disable it to use this one');
+        return;
+      }
+      setPhase('waiting for the game to load');
+      while (!apiReady()) await sleep(2000);
+      setPhase('idle');
+      try { watchQuestStarts(); } catch (_) { /* re-armed every tick */ }
+      try { watchRouter(); } catch (_) { /* re-armed every tick */ }
+      window.khQuestLoop = api;
+      refreshPoints();
+      if (LOOP_CONFIG.resumeAfterReload && store.get(RUN_KEY)) {
+        loopLog('resuming the loop that was running before the reload');
+        startLoop(true);
+      }
+    };
+
+    loopHooks.mount = mountUI;
+    loopHooks.running = () => loopState.running;
+    overlay.mountLoop();
+    return { ...api, init };
+  })();
+
+  // Console: khAbility.exit() / buttons() / party(), record.start() / .stop() /
+  // .list(); khAbility.loop (also window.khQuestLoop) is the quest loop.
   window.khAbility = {
+    loop: questLoop,
     party: showParty,
     exit: exitBattle, press: pressAdvance, tap: clickCanvas,
     buttons: screenButtons, advance: () => advanceButtons().map((n) => n._name),
@@ -1935,8 +3528,17 @@
     config: CONFIG, state: self
   };
 
+  questLoop.init();
+
   while (true) {
     installRecorder();
+    // REC whose battle is gone (lost, retreated, or a raid finished by others)
+    // stops itself, or the panel stays in Off. Two polls in a row, so a
+    // reload's scene swap isn't taken for leaving.
+    if (rec.armed && rec.battleId != null) {
+      if (currentBattleId() === rec.battleId) rec.missing = 0;
+      else if ((rec.missing += 1) >= 2) stopRecording('left');
+    }
     const scene = activeScene();
     overlay.ensure();
     if (control.mode !== 'off' && engageable(scene)) {
@@ -1945,37 +3547,40 @@
       if (self.lastSceneToken !== token && !settled.has(battleId)) {
         self.lastSceneToken = token;
         self.lastBattleId = battleId;
+        // Drop the previous battle's result now: lastBattleId already points
+        // here and the hoster reads the pair together.
+        self.result = null;
         self.status = CONFIG.execute ? 'running' : 'dry-run';
         try {
           const result = await runBattle(scene);
           self.result = result;
-          // Aborted runs stay eligible, so the rebuilt scene re-enters them. That
-          // is what makes a manual reload re-arm the bot.
-          if (result.won || result.defeated || result.ended) {
+          // Aborted runs stay eligible: a manual reload re-arms the bot.
+          if (result.revived) {
+            self.status = rearm(battleId, 'revived') ? 'resuming' : 'stalled';
+          } else if (result.won || result.defeated || result.ended) {
             settled.add(battleId);
             self.status = 'complete';
           } else if (result.aborted || result.stopped) {
-            // Stop stays put until the panel's Resume / Từ đầu re-arms it.
+            // Stop waits for Resume / Từ đầu.
             self.status = result.stopped ? 'stopped' : 'aborted';
           } else {
             await sleep(CONFIG.resumeDelayMs);
-            // A failed request is retired on a budget; a turn guard or cycle cap
-            // performed no reload, so re-arm it explicitly.
+            // Failures retire on a budget; a turn guard or cycle cap did no
+            // reload, so re-arm.
             self.status = result.failed
               ? noteFailure(battleId, result.failureReason || 'request failed')
               : (rearm(battleId, result.turnGuard ? 'turn-guard'
                 : result.stalled || 'no-terminal-outcome') ? 'resuming' : 'stalled');
           }
         } catch (error) {
-          // Drop the previous run's result: lastBattleId already points at THIS
-          // battle, so leaving it in place reports the last battle's win as this
-          // one's to anything reading the state (the hoster does).
+          // Drop the previous run's result, or it reads as this battle's.
           self.result = null;
           self.error = String(error);
           console.error('[Kamihime]', error);
           await sleep(CONFIG.resumeDelayMs);
           self.status = noteFailure(battleId, `error: ${String(error)}`);
         }
+        if (self.status === 'complete' || self.status === 'error') releaseBossScript();
       }
     }
     await sleep(CONFIG.pollMs);
