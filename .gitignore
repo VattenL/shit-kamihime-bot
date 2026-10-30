@@ -31,9 +31,6 @@ data/roulette_seeds.jsonl
 *.orig
 tempCodeRunnerFile.py
 
-# Archived older version, its own git repo
-shit-kamihime-bot/
-
 # IDE
 .idea/
 
