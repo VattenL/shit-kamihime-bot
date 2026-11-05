@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kamihime Ability Script (no loop)
 // @namespace    local.kamihime.tools
-// @version      1.16.6
+// @version      1.16.9
 // @description  Auto (color priority), Script (line by line from a panel), or Off. REC turns a hand-played battle into a script.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
 // @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
@@ -10,7 +10,7 @@
 // @sandbox      raw
 // ==/UserScript==
 
-// Built from kamihime_ability_script.user.js 1.16.6 by
+// Built from kamihime_ability_script.user.js 1.16.9 by
 // tools/build_ability_public.py, with the quest-repeat tab left out.
 // Edit the source and rebuild; changes made here are overwritten.
 
@@ -145,6 +145,15 @@
       return /^quest\/q_003/.test(String(kh.createInstance('router').getCurrentFragment?.() || ''));
     } catch (_) { return false; }
   };
+
+  // Story playback (harem scenes, story text) runs on #!scenario/*.
+  const onStoryRoute = () => {
+    let fragment = '';
+    try { fragment = String(kh.createInstance('router').getCurrentFragment?.() || ''); } catch (_) {}
+    return /^scenario\//.test(fragment || String(location.hash).replace(/^#!/, ''));
+  };
+  // on: last poll saw a story; prevMode: what to put back when it ends.
+  const story = { on: false, prevMode: null };
 
   // Not engageable mid-rebuild or before the battle UI exists (story opening
   // scenario). characterAbilityList is the client's readiness signal.
@@ -672,34 +681,46 @@
       const saved = (() => {
         try { return JSON.parse(store.get(PANEL_POS_KEY, 'null')); } catch (_) { return null; }
       })();
-      if (Number.isFinite(saved?.left) && Number.isFinite(saved?.top)) place(saved.left, saved.top);
+      if (Number.isFinite(saved?.left) && (saved.bottom || Number.isFinite(saved.top))) {
+        place(saved.left, saved.bottom ? Infinity : saved.top);
+      }
+      new ResizeObserver(refit).observe(root);
     };
 
-    // Kept across loads, clamped so the header stays on screen.
+    // Kept across loads and fully on screen. Touching the bottom edge pins the panel
+    // there, so expanding it opens upwards instead of running off the frame.
     const PANEL_POS_KEY = 'khAbility.panelPos';
+    let placed = false;
+    let pinned = false;
     const place = (left, top) => {
       if (!root || !ui) return;
       const x = Math.min(Math.max(0, left), Math.max(0, window.innerWidth - root.offsetWidth));
-      const y = Math.min(Math.max(0, top), Math.max(0, window.innerHeight - ui.head.offsetHeight));
-      root.style.left = `${x}px`;
-      root.style.top = `${y}px`;
-      root.style.right = 'auto';
+      placed = true;
+      pinned = top >= window.innerHeight - root.offsetHeight;
+      Object.assign(root.style, pinned
+        ? { left: `${x}px`, top: 'auto', right: 'auto', bottom: '0px' }
+        : { left: `${x}px`, top: `${Math.max(0, top)}px`, right: 'auto', bottom: 'auto' });
     };
     const savePlace = () => {
-      if (!root || root.style.right !== 'auto') return;
+      if (!root || !placed) return;
+      const box = root.getBoundingClientRect();
       store.set(PANEL_POS_KEY, JSON.stringify(
-        { left: parseFloat(root.style.left), top: parseFloat(root.style.top) }));
+        pinned ? { left: box.left, bottom: true } : { left: box.left, top: box.top }));
     };
     const resetPlace = () => {
       if (!root) return;
-      Object.assign(root.style, { left: 'auto', top: '8px', right: '8px' });
+      placed = false;
+      pinned = false;
+      Object.assign(root.style, { left: 'auto', top: '8px', right: '8px', bottom: 'auto' });
       try { localStorage.removeItem(PANEL_POS_KEY); } catch (_) {}
     };
-    window.addEventListener('resize', () => {
-      if (root && root.style.right === 'auto') {
-        place(parseFloat(root.style.left), parseFloat(root.style.top));
-      }
-    });
+    // Collapse, expand, tab switches and a growing log all land here.
+    const refit = () => {
+      if (!root) return;
+      const box = root.getBoundingClientRect();
+      if (placed || box.bottom > window.innerHeight) place(box.left, pinned ? Infinity : box.top);
+    };
+    window.addEventListener('resize', refit);
 
     function fillRecordings(select) {
       if (!ui) return;
@@ -793,6 +814,8 @@
   // A run in flight aborts via stale(); clearing the token re-enters the battle
   // in the new mode. persist:false is the recorder's temporary Off.
   const setMode = (mode, { persist = true } = {}) => {
+    // A mode picked by hand during a story stays after it.
+    if (persist) story.prevMode = null;
     // Picking a mode by hand ends a recording, or the bot's own requests would
     // be recorded as taps.
     if (persist && rec.armed) {
@@ -815,6 +838,25 @@
     if (mode === 'off') self.status = 'off';
     overlay.status(mode === 'off' ? 'off: đánh tay' : '');
     logLine(`mode -> ${mode}`);
+  };
+
+  // Off while a story plays (temporary, not saved), the previous mode back once
+  // the router leaves it.
+  const followStory = () => {
+    const on = hasGame() && onStoryRoute();
+    if (on === story.on) return;
+    story.on = on;
+    if (on) {
+      if (control.mode === 'off') return;
+      story.prevMode = control.mode;
+      setMode('off', { persist: false });
+      overlay.status('off: story');
+      logLine(`story: off (sau story về ${story.prevMode})`);
+    } else if (story.prevMode) {
+      const prev = story.prevMode;
+      story.prevMode = null;
+      if (control.mode === 'off') setMode(prev, { persist: false });
+    }
   };
 
   // A paused run continues in place; anything else re-enters on the next poll.
@@ -2613,6 +2655,7 @@
     }
     const scene = activeScene();
     overlay.ensure();
+    followStory();
     if (control.mode !== 'off' && engageable(scene)) {
       const token = scene.__instanceId;
       const battleId = scene.getBattleId();

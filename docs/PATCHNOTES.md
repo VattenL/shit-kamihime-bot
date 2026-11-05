@@ -1,5 +1,44 @@
 # Kamihime Ability Bypass - Patch Notes
 
+## Raid Hoster 1.17.0 / Leecher 2.4.0
+
+- **Pick a wanted support summon.** `wantedSupports` lists eidolons by
+  `summon_id`, minimum level and an ATK-% pattern on `effect_description`
+  (uncap only shows there). The first row matching an entry, in list order, is
+  taken on the shown tab, in both the screen walk and the API path; with no
+  match it takes the first row of `fallbackElement` (default 5, light), then
+  `supporterIndex`. Defaults: maxed Shuten-Doji (5065,
+  lv 100, ATK 100%), then maxed Heavenly Light Catastrophe (5032, lv 150, ATK
+  100%). The log names the supporter taken.
+
+## Ability Script 1.16.9 / Quest Loop 1.1.7
+
+- **Quest loop: shorter wait before Retry.** On the result screen Retry is
+  pressed 1 s after it shows (was 3 s), pressed again at most every 4 s if
+  the screen does not move on (was 10 s), and with no Retry drawn the loop
+  navigates to the setup screen after 5 s (was 12 s). The wait for the
+  battle's outcome is unchanged; it ends as soon as the outcome arrives.
+
+## Ability Script 1.16.8
+
+- **Off while a story plays.** On a story screen (router on `scenario/*`:
+  harem scenes, story text) the script switches to Off, and back to the mode
+  it was in once the story screen is left. The Off is temporary and not saved,
+  so a reload during a story still loads the saved mode. A mode picked by hand
+  during the story stays afterwards. Not while the Quest loop runs: its story
+  quests keep Auto. The DMM copy is re-synced (it was still on 1.16.6) and the
+  public build rebuilt.
+
+## Ability Script 1.16.7 / Quest Loop 1.1.6
+
+- **Panels open upwards at the bottom edge.** A panel whose bottom touches the
+  bottom of the game frame is pinned there: expanding it, switching tabs or a
+  growing log push it up instead of off the screen, and collapsing it drops
+  the header back to the edge. Dragging it up unpins it. Panels are now kept
+  fully on screen while dragged, not just the header. The pinned state is
+  saved with the position. Same change in the Leecher, Hoster and Story
+  Runner panels.
+
 ## Ability Script 1.16.6 / Quest Loop 1.1.5
 
 - **Quest loop: leaves the result screen in a window without focus.** The

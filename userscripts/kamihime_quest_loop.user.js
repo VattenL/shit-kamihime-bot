@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kamihime Quest Loop
 // @namespace    local.kamihime.tools
-// @version      1.1.5
+// @version      1.1.7
 // @description  Re-runs the same quest until Stop is pressed, walking the real screens (result -> Retry -> supporter -> Go to Quest -> battle). Userscript port of elem.py.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
 // @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
@@ -60,11 +60,11 @@
     // Result screen up, with nothing pressed, this long before Retry; then at
     // most one Retry per retryRepressMs. Pressed on sight, and again every 1.6s
     // while a navigation was slow, the loop hit an error every 20-30 runs.
-    retryDelayMs: 3000,
-    retryRepressMs: 10000,
+    retryDelayMs: 1000,
+    retryRepressMs: 4000,
     // On the result route with no Retry drawn this long: navigate where Retry
     // goes.
-    resultFallbackMs: 12000,
+    resultFallbackMs: 5000,
     // Nothing pressable for this long, off battle: go back to the quest's setup
     // screen with the params recorded from the last real navigation there.
     stallMs: 30000,
@@ -901,16 +901,32 @@
     // The game canvas listens for keys on the page; keep typing in the box.
     els.max.addEventListener('keydown', (e) => e.stopPropagation());
 
+    // Touching the bottom edge pins the panel there, so expanding it opens
+    // upwards instead of running off the frame.
+    let pinned = false;
+    const place = (left, top) => {
+      const x = Math.min(Math.max(0, left), Math.max(0, window.innerWidth - root.offsetWidth));
+      pinned = top >= window.innerHeight - root.offsetHeight;
+      Object.assign(root.style, pinned
+        ? { left: `${x}px`, top: 'auto', bottom: '0px' }
+        : { left: `${x}px`, top: `${Math.max(0, top)}px`, bottom: 'auto' });
+    };
+    const refit = () => {
+      const box = root.getBoundingClientRect();
+      place(box.left, pinned ? Infinity : box.top);
+    };
+    window.addEventListener('resize', refit);
+    new ResizeObserver(refit).observe(root);
+
     const hd = root.querySelector('.hd');
     let dx = 0, dy = 0, dragging = false;
     hd.addEventListener('mousedown', (e) => {
-      dragging = true; dx = e.clientX - root.offsetLeft; dy = e.clientY - root.offsetTop;
+      const box = root.getBoundingClientRect();
+      dragging = true; dx = e.clientX - box.left; dy = e.clientY - box.top;
       e.preventDefault();
     });
     window.addEventListener('mousemove', (e) => {
-      if (!dragging) return;
-      root.style.left = `${e.clientX - dx}px`;
-      root.style.top = `${e.clientY - dy}px`;
+      if (dragging) place(e.clientX - dx, e.clientY - dy);
     });
     window.addEventListener('mouseup', () => { dragging = false; });
   }

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Kamihime Story Runner
 // @namespace    local.kamihime.tools
-// @version      1.1.0
-// @description  Skips through story through the API: every unread character harem episode, or every locked epic quest (unlocked element by element, story chapters up to the first battle).
+// @version      1.2.1
+// @description  Through the API: skips every unread character harem episode or every locked epic quest (unlocked element by element, story chapters up to the first battle); limit breaks characters to a per-rarity target and levels them to their current cap.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
 // @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
 // @run-at       document-idle
@@ -17,8 +17,9 @@
   window.__khStoryInstalled = true;
 
   const CONFIG = {
-    // Random wait before each API step; the client took 2-8 s per skip.
+    // Random wait before each API step; the client took 2-8 s per skip, 2-5 s per upgrade.
     stepDelayMs: [1500, 3500],
+    readDelayMs: [300, 800],
     apiTimeoutMs: 20000,
     screenWaitMs: 15000,
     settleMs: 1200,
@@ -33,6 +34,17 @@
       alsoUnlocked: false,
       // Never unlock below this many gems.
       gemReserve: 0
+    },
+    upgrade: {
+      // Same list the Characters screen draws, with the player's saved filter and sort.
+      displayFilter: 'book_chara',
+      // Target overlimit per rarity, capped at max_overlimit_count; 'max' = full.
+      // The 81-90 exceed track needs a different break and is never touched.
+      breakTarget: { SSR: 3, SR: 3, R: 'max' },
+      // When the spheres can't reach the cap, put the rest into that character and stop.
+      spendPartial: false,
+      // Give up after this many characters fail in a row.
+      maxFailStreak: 3
     }
   };
 
@@ -41,18 +53,17 @@
   };
 
   const state = window.__khStory = {
-    mode: null, // harem | epic
+    mode: null, // harem | epic | break | level
     status: 'idle', // idle | running | stopping | done | error
-    progress: '', done: 0, unlocked: 0, failed: null, log: []
+    progress: '', done: 0, unlocked: 0, skipped: 0, failed: 0, error: null
   };
   let stopRequested = false;
   const stopped = () => new Error('stopped');
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const pause = () => {
-    const [lo, hi] = CONFIG.stepDelayMs;
-    return sleep(lo + Math.random() * (hi - lo));
-  };
+  const between = ([lo, hi]) => sleep(lo + Math.random() * (hi - lo));
+  const pause = () => between(CONFIG.stepDelayMs);
+  const readPause = () => between(CONFIG.readDelayMs);
   const waitFor = async (pred, ms) => {
     const deadline = Date.now() + ms;
     while (Date.now() < deadline) {
@@ -179,7 +190,7 @@
           try {
             q = nextHarem(await haremQuests(id));
           } catch (e) {
-            log(`#${i + 1} ${id}: episode list failed (${e.message}), skipped`);
+            log(`#${i + 1} ${id}: episode list failed (${e.message}), skipped`, 'err');
             break;
           }
           if (!q) break;
@@ -311,42 +322,186 @@
     return `${state.unlocked} unlocked, ${state.done} chapters`;
   }
 
-  // ------------------------------------------------------------------- run --
+  // --------------------------------------------------------------- upgrade --
 
-  const RUNNERS = { harem: runHarem, epic: runEpic };
+  // List items carry rare as ssrare/srare/rare and no name, max_level or exp.
+  const RARITY = { ssrare: 'SSR', srare: 'SR', rare: 'R', SSR: 'SSR', SR: 'SR', R: 'R' };
 
-  const log = (msg) => {
-    state.log.push(`${new Date().toLocaleTimeString()} ${msg}`);
-    if (state.log.length > 300) state.log.shift();
-    console.log(`[story:${state.mode}]`, msg);
-    render();
+  const characterList = async () => (await httpGet('/a_characters/', {
+    display_filter_name: CONFIG.upgrade.displayFilter, page: 1, per_page: 100000, from_tower: false
+  }))?.data || [];
+  const character = (id) => httpGet(`/a_characters/${id}`);
+  const upgradeInfo = (id) => httpGet(`/a_characters/${id}/enhance_evolve_info`);
+  const spheres = async (id) =>
+    Number((await httpGet(`/a_characters/${id}/enhance_exp_spheres`))?.level_exp?.has_amount) || 0;
+  // { data: { "<level>": { level, point } } }, point = total exp from level 1.
+  // 81-90 restart from 0: that's the exceed track.
+  const expTable = async (id) =>
+    (await httpGet('/characters/experience_point_list', { a_character_id: id }))?.data || {};
+
+  const breakTargetFor = (c) => {
+    const want = CONFIG.upgrade.breakTarget[RARITY[c.rare]];
+    const max = Number(c.max_overlimit_count) || 0;
+    if (want == null) return 0;
+    return want === 'max' ? max : Math.min(want, max);
   };
 
-  // dryRun lists what would be played (epic also walks the tabs) without starting anything.
+  // Each character is tried on its own; a run only ends on a streak of failures.
+  // fn returns 'skip', 'end' (stop cleanly), or anything else for done.
+  async function eachCharacter(list, fn) {
+    let streak = 0;
+    for (const [i, c] of list.entries()) {
+      if (stopRequested) throw stopped();
+      state.progress = `${i + 1}/${list.length}`;
+      render();
+      try {
+        const out = await fn(c, i);
+        if (out === 'end') return;
+        if (out === 'skip') state.skipped++;
+        else state.done++;
+        streak = 0;
+      } catch (e) {
+        if (e.message === 'stopped') throw e;
+        state.failed++;
+        log(`#${i + 1} ${c.a_character_id}: ${e.message}`, 'err');
+        if (++streak >= CONFIG.upgrade.maxFailStreak) {
+          throw new Error(`${streak} failures in a row, last: ${e.message}`);
+        }
+      }
+    }
+  }
+
+  // One star per call even though next_overlimit_count takes a jump (0 -> 2 worked):
+  // evolvable only says the next step is affordable, so stepping stops where materials run out.
+  async function runBreak({ dryRun = false } = {}) {
+    const list = await characterList();
+    log(`${list.length} characters`);
+    await eachCharacter(list, async (c, i) => {
+      const target = breakTargetFor(c);
+      let have = Number(c.overlimit_count) || 0;
+      if (have >= target) return 'skip';
+      const tag = `#${i + 1} ${RARITY[c.rare] || c.rare} ${c.a_character_id}`;
+      if (dryRun) {
+        log(`[dry] ${tag}: ${have} -> ${target}`);
+        return 'skip';
+      }
+      const from = have;
+      let name = '';
+      while (have < target) {
+        if (stopRequested) throw stopped();
+        await readPause();
+        if (!(await upgradeInfo(c.a_character_id))?.evolvable) break;
+        await pause();
+        const res = await httpPost(`/a_characters/${c.a_character_id}/evolve`, { next_overlimit_count: have + 1 });
+        if (res?.character?.overlimit_count !== have + 1) {
+          throw new Error(`evolve to ${have + 1}: ${JSON.stringify(res).slice(0, 200)}`);
+        }
+        have++;
+        name = res.character.name || name;
+      }
+      if (have === from) {
+        log(`${tag}: not evolvable at ${have} (materials?), skipped`, 'err');
+        return 'skip';
+      }
+      log(`${tag} ${name}: ${from} -> ${have}${have < target ? ` (wanted ${target})` : ''}`, 'ok');
+    });
+    return `${state.done} broken, ${state.skipped} skipped, ${state.failed} failed`;
+  }
+
+  // max_level follows the current overlimit (SSR: 40 + 10 per star), so the cap is read
+  // per character right before levelling it.
+  // exp is read as progress inside the current level: every capture had exp 0, and if it
+  // were a running total this reading only undershoots, never spends extra spheres.
+  async function runLevel({ dryRun = false } = {}) {
+    const cfg = CONFIG.upgrade;
+    const list = await characterList();
+    log(`${list.length} characters`);
+    let table = null;
+    await eachCharacter(list, async (c, i) => {
+      await readPause();
+      const d = await character(c.a_character_id);
+      const tag = `#${i + 1} ${d?.rare || RARITY[c.rare]} ${d?.name || c.a_character_id}`;
+      if (!d || d.level >= d.max_level) return 'skip';
+      table ??= await expTable(c.a_character_id);
+      const point = (lv) => Number(table[String(lv)]?.point);
+      const need = point(d.max_level) - point(d.level) - (Number(d.exp) || 0);
+      if (!(need > 0)) throw new Error(`no exp table entry for ${d.level} -> ${d.max_level}`);
+      const pool = await spheres(c.a_character_id);
+      if (dryRun) {
+        log(`[dry] ${tag}: ${d.level} -> ${d.max_level}, ${need} exp (have ${pool})`);
+        return 'skip';
+      }
+      let use = need;
+      if (pool < need) {
+        if (!cfg.spendPartial || pool <= 0) {
+          log(`${tag}: needs ${need} exp, only ${pool} left`, 'err');
+          return 'end';
+        }
+        use = pool;
+      }
+      await pause();
+      const res = await httpPost(`/a_characters/${c.a_character_id}/enhance_by_exp_sphere`, {
+        use_exp_point: use, use_bonus_point: 0, use_exceed_exp_point: 0
+      });
+      const after = res?.result?.after;
+      if (res?.result?.success_type !== 'success' || !after) {
+        throw new Error(`enhance: ${JSON.stringify(res).slice(0, 200)}`);
+      }
+      const ups = (res.result.character_ability_upgrades || []).map((u) => u.ability_name_after);
+      log(`${tag}: ${d.level} -> ${after.level}${after.max ? '' : ` (cap ${d.max_level})`}, ${use} exp`
+        + (ups.length ? `, ${ups.join(', ')}` : ''), 'ok');
+      if (use < need) {
+        state.done++;
+        return 'end';
+      }
+    });
+    return `${state.done} levelled, ${state.skipped} skipped, ${state.failed} failed`;
+  }
+
+  // ------------------------------------------------------------------- run --
+
+  const RUNNERS = { harem: runHarem, epic: runEpic, break: runBreak, level: runLevel };
+  const LABELS = { harem: 'Harem', epic: 'Epic', break: 'Limit break', level: 'Level up' };
+
+  const els = {};
+  function log(msg, cls = '') {
+    console.log(`[story:${state.mode}]`, msg);
+    if (!els.log) return;
+    const line = document.createElement('div');
+    if (cls) line.className = cls;
+    line.textContent = `${new Date().toLocaleTimeString()}  ${msg}`;
+    els.log.appendChild(line);
+    els.log.scrollTop = els.log.scrollHeight;
+    while (els.log.children.length > 300) els.log.removeChild(els.log.firstChild);
+  }
+
+  // dryRun lists what would be done without sending a write (epic still walks the tabs).
   async function start(mode, opts = {}) {
     if (!RUNNERS[mode] || state.status === 'running' || state.status === 'stopping') return;
     stopRequested = false;
-    Object.assign(state, { mode, status: 'running', progress: '', done: 0, unlocked: 0, failed: null });
+    Object.assign(state, {
+      mode, status: 'running', progress: '', done: 0, unlocked: 0, skipped: 0, failed: 0, error: null
+    });
     render();
     try {
       const summary = await RUNNERS[mode](opts);
       state.status = 'done';
-      log(`finished: ${summary}`);
+      log(`${LABELS[mode]} finished: ${summary}`, 'ok');
     } catch (e) {
       if (e.message === 'stopped') {
         state.status = 'idle';
-        log(`stopped after ${state.done}`);
+        log(`${LABELS[mode]} stopped after ${state.done}`);
       } else {
         state.status = 'error';
-        state.failed = e.message;
-        log(`error: ${e.message}`);
+        state.error = e.message;
+        log(`error: ${e.message}`, 'err');
       }
     }
     state.progress = '';
     render();
   }
 
-  // Stop lands between quests, so none is left open.
+  // Stop lands between API calls, so no quest is left open and no upgrade is cut in half.
   const stop = () => {
     if (state.status !== 'running') return;
     stopRequested = true;
@@ -356,135 +511,206 @@
 
   // ----------------------------------------------------------------- panel --
 
-  const UI_KEY = 'khStoryPanel';
-  const loadUi = () => {
-    try { return JSON.parse(localStorage.getItem(UI_KEY)) || {}; } catch (_) { return {}; }
+  // Same look as the ability script's panel.
+  const css = `
+    #kh-story { position: fixed; left: 8px; bottom: 40px; z-index: 2147483647; width: 280px;
+      max-height: 92vh; display: flex; flex-direction: column; background: rgba(0,0,0,.88);
+      color: #ddd; font: 11px/1.35 Consolas, monospace; border: 1px solid #555;
+      border-radius: 4px; }
+    #kh-story * { box-sizing: border-box; }
+    #kh-story button { background: #444; color: #ddd; border: 1px solid #666;
+      border-radius: 3px; padding: 1px 7px; cursor: pointer; font: inherit; }
+    #kh-story button:hover { filter: brightness(1.2); }
+    #kh-story button:disabled { opacity: .4; cursor: default; filter: none; }
+    #kh-story .hd { display: flex; gap: 4px; align-items: center; padding: 3px 6px;
+      background: #222; user-select: none; cursor: move; touch-action: none; }
+    #kh-story .hd .title { flex: 1; }
+    #kh-story .dot { width: 7px; height: 7px; border-radius: 50%; background: #555; }
+    #kh-story .dot.on { background: #2a6; }
+    #kh-story .dot.busy { background: #e93; }
+    #kh-story .bd { display: flex; flex-direction: column; gap: 4px; padding: 4px 6px;
+      min-height: 0; overflow: auto; }
+    #kh-story.collapsed .bd { display: none; }
+    #kh-story .stats { display: flex; gap: 10px; align-items: center; color: #aaa; }
+    #kh-story .stats b { color: #eee; font-weight: normal; }
+    #kh-story .phase { color: #9f9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #kh-story .phase.err { color: #f77; }
+    #kh-story .btns { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+    #kh-story .btns .lbl { width: 52px; color: #888; }
+    #kh-story button.go { background: #2a6; }
+    #kh-story button.go.stop { background: #a33; }
+    #kh-story .log { min-height: 60px; max-height: 25vh; overflow: auto; color: #9cf;
+      border-top: 1px solid #444; padding-top: 4px; user-select: text; }
+    #kh-story .log div { white-space: pre-wrap; word-break: break-word; }
+    #kh-story .log .err { color: #f77; }
+    #kh-story .log .ok { color: #9f9; }
+  `;
+
+  const POS_KEY = 'khStory.panelPos';
+  const store = {
+    get(key) { try { return localStorage.getItem(key); } catch (_) { return null; } },
+    set(key, value) { try { localStorage.setItem(key, value); } catch (_) {} },
+    del(key) { try { localStorage.removeItem(key); } catch (_) {} }
   };
-  const saveUi = () => {
-    try { localStorage.setItem(UI_KEY, JSON.stringify(ui)); } catch (_) {}
-  };
-  const ui = Object.assign({ x: null, y: null, minimized: false }, loadUi());
 
-  const panel = document.createElement('div');
-  Object.assign(panel.style, {
-    position: 'fixed', zIndex: 2147483647,
-    font: '12px sans-serif', color: '#fff',
-    background: 'rgba(0,0,0,.65)', border: '1px solid #888', borderRadius: '4px',
-    userSelect: 'none', width: '230px'
-  });
-
-  // Header: drag handle, live summary when minimized, minimize toggle.
-  const header = document.createElement('div');
-  Object.assign(header.style, {
-    display: 'flex', alignItems: 'center', gap: '6px', padding: '2px 6px',
-    cursor: 'move', font: 'bold 11px sans-serif', background: 'rgba(255,255,255,.08)'
-  });
-  const title = document.createElement('div');
-  Object.assign(title.style, { flex: '1', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' });
-  const minBtn = document.createElement('div');
-  Object.assign(minBtn.style, { cursor: 'pointer', padding: '0 4px', font: 'bold 13px sans-serif' });
-  header.append(title, minBtn);
-
-  const body = document.createElement('div');
-  Object.assign(body.style, { padding: '4px 6px' });
-  const row = document.createElement('div');
-  Object.assign(row.style, { display: 'flex', gap: '4px' });
-  const status = document.createElement('div');
-  Object.assign(status.style, {
-    marginTop: '3px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', opacity: '.85'
-  });
-
-  const buttons = {};
-  for (const [mode, label] of [['harem', 'Harem'], ['epic', 'Epic']]) {
-    const b = document.createElement('div');
-    Object.assign(b.style, {
-      flex: '1', textAlign: 'center', padding: '2px 0', font: 'bold 12px sans-serif',
-      border: '1px solid #888', borderRadius: '3px', cursor: 'pointer'
+  // Kept across loads and fully on screen. Touching the bottom edge pins the panel
+  // there, so expanding it opens upwards instead of running off the frame.
+  function makePlaceable(root, head) {
+    const HOME = { left: '8px', top: 'auto', right: 'auto', bottom: '40px' };
+    let placed = false;
+    let pinned = false;
+    const place = (left, top) => {
+      const x = Math.min(Math.max(0, left), Math.max(0, window.innerWidth - root.offsetWidth));
+      placed = true;
+      pinned = top >= window.innerHeight - root.offsetHeight;
+      Object.assign(root.style, pinned
+        ? { left: `${x}px`, top: 'auto', right: 'auto', bottom: '0px' }
+        : { left: `${x}px`, top: `${Math.max(0, top)}px`, right: 'auto', bottom: 'auto' });
+    };
+    const savePlace = () => {
+      if (!placed) return;
+      const box = root.getBoundingClientRect();
+      store.set(POS_KEY, JSON.stringify(pinned ? { left: box.left, bottom: true } : { left: box.left, top: box.top }));
+    };
+    const resetPlace = () => {
+      placed = false;
+      pinned = false;
+      Object.assign(root.style, HOME);
+      store.del(POS_KEY);
+    };
+    // Collapse, expand and a growing log all land here.
+    const refit = () => {
+      const box = root.getBoundingClientRect();
+      if (placed || box.bottom > window.innerHeight) place(box.left, pinned ? Infinity : box.top);
+    };
+    head.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || event.target.closest('button')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const box = root.getBoundingClientRect();
+      const dx = event.clientX - box.left;
+      const dy = event.clientY - box.top;
+      head.setPointerCapture(event.pointerId);
+      const move = (e) => place(e.clientX - dx, e.clientY - dy);
+      const up = () => {
+        head.removeEventListener('pointermove', move);
+        head.removeEventListener('pointerup', up);
+        head.removeEventListener('pointercancel', up);
+        savePlace();
+      };
+      head.addEventListener('pointermove', move);
+      head.addEventListener('pointerup', up);
+      head.addEventListener('pointercancel', up);
     });
-    b.dataset.label = label;
-    b.addEventListener('click', () => {
-      if (state.mode === mode && state.status === 'running') stop();
-      else start(mode);
+    head.addEventListener('dblclick', (event) => {
+      if (!event.target.closest('button')) resetPlace();
     });
-    buttons[mode] = b;
-    row.appendChild(b);
-  }
-  body.append(row, status);
-  panel.append(header, body);
-
-  // Kept fully on screen; with no saved spot it sits above the speed button.
-  const place = () => {
-    const w = panel.offsetWidth || 230;
-    const h = panel.offsetHeight || 60;
-    if (ui.x == null || ui.y == null) {
-      ui.x = 6;
-      ui.y = window.innerHeight - h - 30;
+    window.addEventListener('resize', refit);
+    new ResizeObserver(refit).observe(root);
+    let saved = null;
+    try { saved = JSON.parse(store.get(POS_KEY) || 'null'); } catch (_) { saved = null; }
+    if (Number.isFinite(saved?.left) && (saved.bottom || Number.isFinite(saved.top))) {
+      place(saved.left, saved.bottom ? Infinity : saved.top);
     }
-    ui.x = Math.max(0, Math.min(ui.x, window.innerWidth - w));
-    ui.y = Math.max(0, Math.min(ui.y, window.innerHeight - h));
-    panel.style.left = `${ui.x}px`;
-    panel.style.top = `${ui.y}px`;
-  };
+  }
 
-  let drag = null;
-  header.addEventListener('pointerdown', (e) => {
-    if (e.target === minBtn || e.button !== 0) return;
-    drag = { dx: e.clientX - ui.x, dy: e.clientY - ui.y };
-    header.setPointerCapture(e.pointerId);
-    e.preventDefault();
-  });
-  header.addEventListener('pointermove', (e) => {
-    if (!drag) return;
-    ui.x = e.clientX - drag.dx;
-    ui.y = e.clientY - drag.dy;
-    place();
-  });
-  const endDrag = () => {
-    if (!drag) return;
-    drag = null;
-    saveUi();
-  };
-  header.addEventListener('pointerup', endDrag);
-  header.addEventListener('pointercancel', endDrag);
-  minBtn.addEventListener('click', () => {
-    ui.minimized = !ui.minimized;
-    saveUi();
+  function buildUI() {
+    const style = document.createElement('style');
+    style.textContent = css;
+    document.head.appendChild(style);
+
+    const root = document.createElement('div');
+    root.id = 'kh-story';
+    root.innerHTML = `
+      <div class="hd" title="Drag to move, double-click to send back to the corner">
+        <span class="dot"></span><span class="title">Story Runner</span><button class="min">–</button>
+      </div>
+      <div class="bd">
+        <div class="stats">done <b class="done">0</b> skipped <b class="skipped">0</b>
+          failed <b class="failed">0</b></div>
+        <div class="phase">idle</div>
+        <div class="btns"><span class="lbl">Story</span>
+          <button class="go" data-mode="harem"></button><button class="go" data-mode="epic"></button></div>
+        <div class="btns"><span class="lbl">Upgrade</span>
+          <button class="go" data-mode="break"></button><button class="go" data-mode="level"></button>
+          <span style="flex:1"></span><button class="copy">Copy log</button></div>
+        <div class="log"></div>
+      </div>`;
+    document.body.appendChild(root);
+
+    Object.assign(els, {
+      root,
+      dot: root.querySelector('.dot'),
+      done: root.querySelector('.done'),
+      skipped: root.querySelector('.skipped'),
+      failed: root.querySelector('.failed'),
+      phase: root.querySelector('.phase'),
+      modes: [...root.querySelectorAll('button[data-mode]')],
+      copy: root.querySelector('.copy'),
+      log: root.querySelector('.log')
+    });
+
+    const toggle = root.querySelector('.min');
+    toggle.onclick = () => {
+      toggle.textContent = root.classList.toggle('collapsed') ? '+' : '–';
+    };
+    ['keydown', 'keyup', 'keypress'].forEach((type) =>
+      root.addEventListener(type, (event) => event.stopPropagation()));
+    makePlaceable(root, root.querySelector('.hd'));
+    for (const b of els.modes) {
+      const mode = b.dataset.mode;
+      b.onclick = () => (state.mode === mode && state.status === 'running' ? stop() : start(mode));
+    }
+    els.copy.onclick = copyLog;
     render();
-    place();
-  });
-  window.addEventListener('resize', place);
+  }
 
   function render() {
+    if (!els.root) return;
     const busy = state.status === 'running' || state.status === 'stopping';
-    for (const [mode, b] of Object.entries(buttons)) {
-      const mine = busy && state.mode === mode;
-      b.textContent = mine ? (state.status === 'stopping' ? 'Stopping…' : `■ ${b.dataset.label}`) : `▶ ${b.dataset.label}`;
-      b.style.borderColor = mine ? '#f80' : '#888';
-      b.style.opacity = busy && !mine ? '.4' : '1';
-      b.style.pointerEvents = busy && !mine ? 'none' : 'auto';
+    for (const b of els.modes) {
+      const mine = busy && state.mode === b.dataset.mode;
+      b.textContent = mine ? (state.status === 'stopping' ? 'Stopping…' : `■ ${LABELS[b.dataset.mode]}`)
+        : `▶ ${LABELS[b.dataset.mode]}`;
+      b.classList.toggle('stop', mine);
+      b.disabled = busy && !mine;
     }
-    const counts = state.mode === 'epic' ? `${state.unlocked} unlocked, ${state.done} ch` : `${state.done} ep`;
+    els.dot.classList.toggle('busy', busy);
+    els.dot.classList.toggle('on', state.status === 'done');
+    els.done.textContent = state.mode === 'epic' ? `${state.done} (${state.unlocked} unlocked)` : state.done;
+    els.skipped.textContent = state.skipped;
+    els.failed.textContent = state.failed;
+    const label = LABELS[state.mode] || '';
     let text = 'idle';
-    if (state.status === 'running') text = `${counts} | ${state.progress}`;
-    else if (state.status === 'stopping') text = `stopping… ${counts}`;
-    else if (state.status === 'done') text = `✓ ${state.mode}: ${counts}`;
-    else if (state.status === 'error') text = `✗ ${state.failed}`;
-    else if (state.mode) text = `stopped ${state.mode}: ${counts}`;
-    status.textContent = text;
-    status.style.color = state.status === 'error' ? '#f88' : '#fff';
-
-    body.style.display = ui.minimized ? 'none' : 'block';
-    panel.style.width = ui.minimized ? '150px' : '230px';
-    minBtn.textContent = ui.minimized ? '▢' : '–';
-    minBtn.title = ui.minimized ? 'Expand' : 'Minimize';
-    title.textContent = ui.minimized && busy ? `Story ■ ${state.mode} ${state.done}` : 'Story';
-    title.style.color = state.status === 'error' ? '#f88' : busy ? '#fb4' : '#fff';
-    panel.style.borderColor = busy ? '#f80' : state.status === 'error' ? '#f44' : '#888';
-    panel.title = state.log.slice(-8).join('\n');
+    if (state.status === 'running') text = `${label}: ${state.progress}`;
+    else if (state.status === 'stopping') text = `${label}: stopping…`;
+    else if (state.status === 'done') text = `${label}: finished`;
+    else if (state.status === 'error') text = `${label}: ${state.error}`;
+    else if (state.mode) text = `${label}: stopped`;
+    els.phase.textContent = text;
+    els.phase.classList.toggle('err', state.status === 'error');
   }
-  render();
-  document.body.appendChild(panel);
-  place();
+
+  // Same fallbacks as the hoster: the nested cross-origin frame often refuses
+  // navigator.clipboard, execCommand still works from a click.
+  async function copyLog() {
+    const text = [...els.log.children].map((line) => line.textContent).join('\n');
+    let ok = false;
+    try { await navigator.clipboard.writeText(text); ok = true; } catch (_) { /* fall back */ }
+    if (!ok) {
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
+      document.body.appendChild(area);
+      area.select();
+      try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+      area.remove();
+    }
+    els.copy.textContent = ok ? `Copied ${els.log.children.length} lines` : 'Copy failed';
+    setTimeout(() => { els.copy.textContent = 'Copy log'; }, 2000);
+  }
+
+  buildUI();
 
   state.start = start;
   state.stop = stop;

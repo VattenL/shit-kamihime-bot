@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kamihime Leecher
 // @namespace    local.kamihime.tools
-// @version      2.3.1
+// @version      2.4.0
 // @description  Joins raid requests from the regular tab by driving the real screens (q_006 -> q_009 -> battle), keeps up to the server limit (5) in flight and claims their results. Userscript port of bots/screen/raid.py.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/top/app.html*
@@ -69,6 +69,15 @@
     pick: 'positional',
     // 0 = own support, 1 = first friend (raid.py's eido_choose occurrence 1).
     supporterIndex: 1,
+    // Tried in order; the first matching row on the shown tab wins, else the
+    // first row of fallbackElement, else supporterIndex. Uncap only shows in
+    // effect_description's numbers.
+    wantedSupports: [
+      { summonId: 5065, level: 100, effect: /ATK↑?\s*100\s*[%％]/ }, // Shuten-Doji (plain), 4 uncaps
+      { summonId: 5032, level: 150, effect: /ATK↑?\s*100\s*[%％]/ } // Heavenly Light Catastrophe, full
+    ],
+    // summon_info.element_type: 0 fire, 1 water, 2 wind, 3 thunder, 4 dark, 5 light. null = off.
+    fallbackElement: 5,
     // Real screens (q_006 row -> q_009 -> Go to Quest) rather than the join API,
     // so the client runs its own checks and restores the last party/summon.
     useScreens: true,
@@ -350,12 +359,34 @@
     return list[Math.min(inFlight, list.length - 1)];
   };
 
+  // Row index to take from a supporter list (records as /a_summons/supporters
+  // returns them, or each q_002/q_009 row's getUserData()).
+  const pickSupporter = (records) => {
+    for (const want of CONFIG.wantedSupports || []) {
+      const i = records.findIndex((r) => {
+        const s = r?.summon_info;
+        return s?.summon_id === want.summonId && s.level >= want.level
+          && (!want.effect || want.effect.test(s.effect_description || ''));
+      });
+      if (i >= 0) return i;
+    }
+    if (CONFIG.fallbackElement != null) {
+      const i = records.findIndex((r) => r?.summon_info?.element_type === CONFIG.fallbackElement);
+      if (i >= 0) return i;
+    }
+    return records[CONFIG.supporterIndex] ? CONFIG.supporterIndex : 0;
+  };
+  const supporterLabel = (record) => {
+    const s = record?.summon_info;
+    return s ? `${s.name} lv${s.level}${record.is_friend ? ' (friend)' : ''}` : '?';
+  };
+
   // API mode only. episodes[0] carries what this account last brought.
   const joinParams = (entry, supporterList, partyIds) => {
     const episode = (entry.episodes || [{}])[0];
     let partyId = episode?.previous_a_party_id;
     if (partyId == null) partyId = (partyIds || []).find((p) => p) ?? null;
-    const chosen = supporterList[CONFIG.supporterIndex] || supporterList[0] || null;
+    const chosen = supporterList[pickSupporter(supporterList)] || null;
     return {
       battleId: entry.a_battle_id,
       summonId: chosen?.summon_info?.a_summon_id ?? null,
@@ -948,12 +979,14 @@
     if (!panels.length) return 'no-supporters';
     await sleep(CONFIG.stepDelayMs);
 
-    const panel = panels[CONFIG.supporterIndex] || panels[0];
+    const records = panels.map((p) => { try { return p.getUserData(); } catch (_) { return null; } });
+    const pick = pickSupporter(records);
+    const panel = panels[pick];
     await settle();
     try { delegate.supportSummonTabElementType = controller.getSeletedTabIndex(); } catch (_) { /* keep */ }
     delegate._touchSupportSummonPanel(panel, panel.getUserData());
     noteAction();
-    log(`  support summon #${panels.indexOf(panel)} of ${panels.length}`);
+    log(`  support summon #${pick} of ${panels.length}: ${supporterLabel(records[pick])}`);
     await sleep(CONFIG.walkStepDelayMs);
 
     watchJoins();
@@ -1581,24 +1614,36 @@
 
   // As the ability script's panel: drag by the header (pointer capture keeps
   // moves coming when the cursor outruns it), double-click to go back to the
-  // corner. Kept across loads, clamped so the header stays on screen.
+  // corner. Kept across loads and fully on screen; touching the bottom edge pins
+  // the panel there, so expanding it opens upwards instead of off the frame.
   const POS_KEY = 'khRaid.panelPos';
   function makePlaceable(root, head) {
+    const HOME = { left: 'auto', top: '8px', right: '8px', bottom: 'auto' };
+    let placed = false;
+    let pinned = false;
     const place = (left, top) => {
       const x = Math.min(Math.max(0, left), Math.max(0, window.innerWidth - root.offsetWidth));
-      const y = Math.min(Math.max(0, top), Math.max(0, window.innerHeight - head.offsetHeight));
-      root.style.left = `${x}px`;
-      root.style.top = `${y}px`;
-      root.style.right = 'auto';
+      placed = true;
+      pinned = top >= window.innerHeight - root.offsetHeight;
+      Object.assign(root.style, pinned
+        ? { left: `${x}px`, top: 'auto', right: 'auto', bottom: '0px' }
+        : { left: `${x}px`, top: `${Math.max(0, top)}px`, right: 'auto', bottom: 'auto' });
     };
     const savePlace = () => {
-      if (root.style.right !== 'auto') return;
-      store.set(POS_KEY, JSON.stringify(
-        { left: parseFloat(root.style.left), top: parseFloat(root.style.top) }));
+      if (!placed) return;
+      const box = root.getBoundingClientRect();
+      store.set(POS_KEY, JSON.stringify(pinned ? { left: box.left, bottom: true } : { left: box.left, top: box.top }));
     };
     const resetPlace = () => {
-      Object.assign(root.style, { left: 'auto', top: '8px', right: '8px' });
+      placed = false;
+      pinned = false;
+      Object.assign(root.style, HOME);
       store.del(POS_KEY);
+    };
+    // Collapse, expand and a growing log all land here.
+    const refit = () => {
+      const box = root.getBoundingClientRect();
+      if (placed || box.bottom > window.innerHeight) place(box.left, pinned ? Infinity : box.top);
     };
     head.addEventListener('pointerdown', (event) => {
       if (event.button !== 0 || event.target.closest('button')) return;
@@ -1622,12 +1667,13 @@
     head.addEventListener('dblclick', (event) => {
       if (!event.target.closest('button')) resetPlace();
     });
-    window.addEventListener('resize', () => {
-      if (root.style.right === 'auto') place(parseFloat(root.style.left), parseFloat(root.style.top));
-    });
+    window.addEventListener('resize', refit);
+    new ResizeObserver(refit).observe(root);
     let saved = null;
     try { saved = JSON.parse(store.get(POS_KEY) || 'null'); } catch (_) { saved = null; }
-    if (Number.isFinite(saved?.left) && Number.isFinite(saved?.top)) place(saved.left, saved.top);
+    if (Number.isFinite(saved?.left) && (saved.bottom || Number.isFinite(saved.top))) {
+      place(saved.left, saved.bottom ? Infinity : saved.top);
+    }
   }
 
   function buildUI() {
