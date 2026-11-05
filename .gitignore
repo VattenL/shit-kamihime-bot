@@ -34,6 +34,11 @@ tempCodeRunnerFile.py
 # IDE
 .idea/
 
+# Agent / assistant tooling
+.claude/
+.kilo/
+.agents/
+
 # Sample / template battle scripts and old copies
 userscripts/*.txt
 
