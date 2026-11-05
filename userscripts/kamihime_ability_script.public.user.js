@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kamihime Ability Script (no loop)
 // @namespace    local.kamihime.tools
-// @version      1.16.9
+// @version      1.17.0
 // @description  Auto (color priority), Script (line by line from a panel), or Off. REC turns a hand-played battle into a script.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
 // @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
@@ -10,7 +10,7 @@
 // @sandbox      raw
 // ==/UserScript==
 
-// Built from kamihime_ability_script.user.js 1.16.9 by
+// Built from kamihime_ability_script.user.js 1.17.0 by
 // tools/build_ability_public.py, with the quest-repeat tab left out.
 // Edit the source and rebuild; changes made here are overwritten.
 
@@ -495,6 +495,30 @@
     const boss = state?.enemy?.[0];
     return boss?.name ? `${boss.name} Lv${boss.level ?? '?'}` : null;
   };
+  // Backup carries both keys: boss links only point at recording ids.
+  const BACKUP_KIND = 'khAbility.backup';
+  const backupText = () => JSON.stringify({
+    kind: BACKUP_KIND, version: 1, at: new Date().toISOString(),
+    recordings: loadRecordings(), bossScripts: loadBossScripts()
+  });
+  const backupSummary = () =>
+    `${Object.keys(loadRecordings()).length} script, ${Object.keys(loadBossScripts()).length} boss`;
+
+  // The nested cross-origin frame often refuses navigator.clipboard;
+  // execCommand works from a click.
+  const copyText = async (text) => {
+    try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* fall back */ }
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+    area.remove();
+    return ok;
+  };
+
   // key/recName: the boss on screen, for the panel. bound: { battleId, prevMode }
   // while a battle runs on its boss's script; prevMode is restored after it.
   const bossLink = { key: null, recName: null, bound: null };
@@ -632,6 +656,37 @@
       const recRow = el('div', 'display:flex;gap:4px;align-items:center;');
       recRow.append(el('span', '', 'bản ghi'), recPick, loadButton, dropButton);
 
+      // Moves recordings + boss links to another browser (Zen -> iPhone).
+      const backupFile = el('input');
+      backupFile.type = 'file';
+      backupFile.accept = '.json,application/json';
+      backupFile.style.display = 'none';
+      backupFile.onchange = async () => {
+        const picked = backupFile.files?.[0];
+        backupFile.value = '';
+        if (picked) restoreBackup(await picked.text());
+      };
+      const backupButton = el('button', BUTTON, 'Backup');
+      backupButton.onclick = () => {
+        download(backupText(), `kamihime-backup-${new Date().toISOString().slice(0, 10)}.json`);
+        logLine(`backup ${backupSummary()}`);
+      };
+      const copyBackupButton = el('button', BUTTON, 'Copy');
+      copyBackupButton.onclick = async () => {
+        const ok = await copyText(backupText());
+        logLine(ok ? `copy backup ${backupSummary()}` : 'copy backup thất bại');
+      };
+      const restoreButton = el('button', BUTTON, 'Restore');
+      restoreButton.onclick = () => backupFile.click();
+      const pasteButton = el('button', BUTTON, 'Paste');
+      pasteButton.onclick = () => {
+        const text = window.prompt('Dán nội dung backup:');
+        if (text) restoreBackup(text);
+      };
+      const backupRow = el('div', 'display:flex;gap:4px;align-items:center;');
+      backupRow.append(el('span', 'flex:1;', 'sao lưu'), backupButton, copyBackupButton,
+        restoreButton, pasteButton, backupFile);
+
       const lineInput = el('input', `${FIELD}width:44px;`);
       lineInput.type = 'number';
       lineInput.min = '1';
@@ -646,7 +701,7 @@
         el('span', 'flex:1;'), importButton, exportButton, file);
 
       const statusEl = el('div', 'min-height:15px;white-space:pre-wrap;');
-      scriptBox.append(editor, controls, recRow, statusEl);
+      scriptBox.append(editor, controls, recRow, backupRow, statusEl);
 
       const bossText = el('span', 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;'
         + 'white-space:nowrap;');
@@ -735,6 +790,27 @@
         })
         : [el('option', '', '(chưa có)')]));
       if (all.some(([id]) => id === keep)) ui.recPick.value = keep;
+    }
+
+    // Merge: entries from the backup replace same-id ones, the rest stay.
+    function restoreBackup(text) {
+      let data = null;
+      try { data = JSON.parse(text); } catch (_) { /* reported below */ }
+      const isMap = (value) => value && typeof value === 'object' && !Array.isArray(value);
+      if (data?.kind !== BACKUP_KIND || !isMap(data.recordings) || !isMap(data.bossScripts)) {
+        logLine('restore: không phải file backup');
+        return;
+      }
+      const recordings = { ...loadRecordings(), ...data.recordings };
+      const bossScripts = { ...loadBossScripts(), ...data.bossScripts };
+      if (!saveRecordings(recordings)) {
+        logLine('restore: không lưu được (localStorage đầy?)');
+        return;
+      }
+      saveBossScripts(bossScripts);
+      fillRecordings();
+      logLine(`restore ${Object.keys(data.recordings).length} script, `
+        + `${Object.keys(data.bossScripts).length} boss (từ ${String(data.at || '?').slice(0, 10)})`);
     }
 
     const refresh = () => {
