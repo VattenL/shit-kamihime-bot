@@ -53,7 +53,6 @@ bots/
 resource/
 tools/
 data/
-CLAUDE.md
 README.md
 docs/ANDROID.md
 docs/ROULETTE.md
@@ -63,3 +62,6 @@ userscripts/kamihime_panel.user.js
 userscripts/kamihime_ability_priority.android.user.js
 userscripts/kamihime_ability_priority.safari.user.js
 userscripts/kh_touch_bridge.user.js
+
+# Device screenshots (may show account names)
+test_img/
