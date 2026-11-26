@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kamihime Ability Script
 // @namespace    local.kamihime.tools
-// @version      1.17.0
+// @version      1.19.0
 // @description  Auto (color priority), Script (line by line from a panel), or Off. REC turns a hand-played battle into a script. Quest loop tab re-runs one quest in Auto.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
 // @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
@@ -480,25 +480,68 @@
     try { localStorage.setItem(RECORDINGS_KEY, JSON.stringify(all)); return true; } catch (_) { return false; }
   };
 
-  // Last saved script run on each boss: { 'Name Lv120': { recId, at } }.
+  // Script per boss: { 'Name Lv120': { recId: id | 'auto', party?: 'A9', pinned?, at } }.
+  // Unpinned entries are learned (the saved script Script mode last ran on
+  // it); pinned ones come from the Map popup and learning leaves them alone.
+  // party is read by the hoster / Leecher to pick the party before a start
+  // (via khAbility.questBosses, quest_id -> boss key, which they fill).
   const BOSS_SCRIPTS_KEY = 'khAbility.bossScripts';
   const loadBossScripts = () => {
     try { return JSON.parse(store.get(BOSS_SCRIPTS_KEY, '{}')) || {}; } catch (_) { return {}; }
   };
   const saveBossScripts = (all) => store.set(BOSS_SCRIPTS_KEY, JSON.stringify(all));
+  // Script per party, for battles nothing else picks for: { 'A9': { recId, at } }.
+  const PARTY_SCRIPTS_KEY = 'khAbility.partyScripts';
+  const loadPartyScripts = () => {
+    try { return JSON.parse(store.get(PARTY_SCRIPTS_KEY, '{}')) || {}; } catch (_) { return {}; }
+  };
+  const savePartyScripts = (all) => store.set(PARTY_SCRIPTS_KEY, JSON.stringify(all));
   // Name + level: one boss has a level per difficulty.
   const bossKeyOf = (state) => {
     const boss = state?.enemy?.[0];
     return boss?.name ? `${boss.name} Lv${boss.level ?? '?'}` : null;
   };
-  // Backup carries both keys: boss links only point at recording ids.
+  // A map entry as a plan (providerPlan's shape), null if its script is gone.
+  const entryPlan = (entry, recordings) => {
+    if (entry?.recId === 'auto') return { mode: 'auto' };
+    const rec = entry?.recId != null ? recordings[entry.recId] : null;
+    return rec?.text ? { mode: 'script', recId: entry.recId, name: rec.name || entry.recId } : null;
+  };
+
+  // /a_parties/list: a_party_ids is the party popup's grid, 12 per group A-G
+  // in tab order; selected_order_number is the selected party's index. Go to
+  // Quest and the API starts select (changeDeck) before they start or join.
+  const PARTY_GROUPS = 'ABCDEFG';
+  const partyLabelAt = (index) => (Number.isInteger(index) && index >= 0 && index < 84
+    ? `${PARTY_GROUPS[Math.floor(index / 12)]}${(index % 12) + 1}` : null);
+  const PARTY_LABELS = Array.from({ length: 84 }, (_, i) => partyLabelAt(i));
+  // Per battle id, so a reload after picking another party keeps the one in use.
+  const BATTLE_PARTY_KEY = 'khAbility.battleParty';
+  const battlePartyLabel = async (battleId) => {
+    let seen = {};
+    try { seen = JSON.parse(sessionStorage.getItem(BATTLE_PARTY_KEY) || '{}') || {}; } catch (_) { seen = {}; }
+    if (seen[battleId]) return seen[battleId];
+    let label = null;
+    try {
+      const list = unwrap(await kh.createInstance('apiABattles')._http.get({ url: '/a_parties/list' }));
+      label = partyLabelAt(Number(list?.selected_order_number));
+    } catch (_) { return null; }
+    if (!label) return null;
+    const keep = Object.entries(seen).slice(-9);
+    try {
+      sessionStorage.setItem(BATTLE_PARTY_KEY, JSON.stringify(Object.fromEntries([...keep, [battleId, label]])));
+    } catch (_) { /* cache only */ }
+    return label;
+  };
+
+  // Backup carries every key: boss and party entries only point at recording ids.
   const BACKUP_KIND = 'khAbility.backup';
   const backupText = () => JSON.stringify({
-    kind: BACKUP_KIND, version: 1, at: new Date().toISOString(),
-    recordings: loadRecordings(), bossScripts: loadBossScripts()
+    kind: BACKUP_KIND, version: 2, at: new Date().toISOString(),
+    recordings: loadRecordings(), bossScripts: loadBossScripts(), partyScripts: loadPartyScripts()
   });
-  const backupSummary = () =>
-    `${Object.keys(loadRecordings()).length} script, ${Object.keys(loadBossScripts()).length} boss`;
+  const backupSummary = () => `${Object.keys(loadRecordings()).length} script, `
+    + `${Object.keys(loadBossScripts()).length} boss, ${Object.keys(loadPartyScripts()).length} party`;
 
   // The nested cross-origin frame often refuses navigator.clipboard;
   // execCommand works from a click.
@@ -515,9 +558,24 @@
     return ok;
   };
 
-  // key/recName: the boss on screen, for the panel. bound: { battleId, prevMode }
-  // while a battle runs on its boss's script; prevMode is restored after it.
-  const bossLink = { key: null, recName: null, bound: null };
+  // key/recName/party: the boss and party on screen, for the panel. bound:
+  // { battleId, mode, prevMode, source } while a battle runs on a picked plan;
+  // prevMode is restored after it.
+  const bossLink = { key: null, recName: null, party: null, bound: null };
+
+  // Per-raid picks from the hoster's / Leecher's "Scripts per raid":
+  // planFor(battleId) -> { mode: 'auto' } | { mode: 'script', recId, name } |
+  // null, null for a battle that script didn't start or join.
+  const providerPlan = (battleId) => {
+    for (const provider of [window.khHost, window.khRaid]) {
+      try {
+        const plan = provider?.planFor?.(battleId);
+        if (plan) return plan;
+      } catch (_) { /* that script's bug, not this battle's */ }
+    }
+    return null;
+  };
+  const hostRunning = () => !!window.khHost?.state?.running;
 
   // Filled by the quest loop section, which runs after the panel is built.
   const loopHooks = { mount: null, running: () => false };
@@ -566,6 +624,10 @@
         resetPlace();
       });
       head.append(el('span', 'flex:1;', 'Kamihime'));
+      const mapButton = el('button', BUTTON, 'Map');
+      mapButton.title = 'Script theo party / boss';
+      mapButton.onclick = () => toggleMap();
+      head.append(mapButton);
       const recButton = el('button', BUTTON, 'REC');
       recButton.onclick = () => toggleRecording();
       head.append(recButton);
@@ -710,9 +772,9 @@
         if (!bossLink.key || !all[bossLink.key]) return;
         delete all[bossLink.key];
         saveBossScripts(all);
-        bossLink.recName = null;
         logLine(`quên script của ${bossLink.key}`);
         refresh();
+        renderMap();
       };
       const bossRow = el('div', 'display:none;gap:4px;align-items:center;padding:3px 6px;'
         + 'border-bottom:1px solid #444;');
@@ -821,6 +883,8 @@
         logLine('restore: không phải file backup');
         return;
       }
+      // partyScripts: version 2 on.
+      const partyIn = isMap(data.partyScripts) ? data.partyScripts : {};
       const recordings = { ...loadRecordings(), ...data.recordings };
       const bossScripts = { ...loadBossScripts(), ...data.bossScripts };
       if (!saveRecordings(recordings)) {
@@ -828,9 +892,197 @@
         return;
       }
       saveBossScripts(bossScripts);
+      savePartyScripts({ ...loadPartyScripts(), ...partyIn });
       fillRecordings();
+      renderMap();
       logLine(`restore ${Object.keys(data.recordings).length} script, `
-        + `${Object.keys(data.bossScripts).length} boss (từ ${String(data.at || '?').slice(0, 10)})`);
+        + `${Object.keys(data.bossScripts).length} boss, ${Object.keys(partyIn).length} party`
+        + ` (từ ${String(data.at || '?').slice(0, 10)})`);
+    }
+
+    // Map popup: script per party and per boss, saved on every change and
+    // read at the next engage. A key is fixed once added (delete + add to
+    // rename). Any edit pins a boss entry, so learning leaves it alone.
+    let mapRoot = null;
+    let mapBody = null;
+    let mapTab = 'party';
+    let mapContext = null;
+    const mapTabs = {};
+    const mapMsg = el('div', 'min-height:15px;color:#f77;');
+    const option = (select, value, text) => {
+      const node = el('option', '', text);
+      node.value = value;
+      select.append(node);
+    };
+    const scriptSelect = (value, recordings) => {
+      const select = el('select', `${FIELD}flex:1;min-width:0;`);
+      option(select, 'auto', 'Auto');
+      Object.entries(recordings)
+        .sort(([, a], [, b]) => String(a.name || '').localeCompare(String(b.name || '')))
+        .forEach(([id, entry]) => option(select, id, entry.name || id));
+      const gone = value != null && value !== 'auto' && !recordings[value];
+      if (gone) option(select, value, '(đã xóa)');
+      select.value = value ?? 'auto';
+      if (gone) select.style.color = '#f77';
+      return select;
+    };
+    const partySelect = (value, blank) => {
+      const select = el('select', `${FIELD}width:56px;flex:none;`);
+      if (blank) option(select, '', blank);
+      PARTY_LABELS.forEach((label) => option(select, label, label));
+      select.value = value || '';
+      return select;
+    };
+    const keyCell = (text, here, width) => {
+      const cell = el('span', `${width};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;`
+        + (here ? 'color:#9f9;' : ''), `${here ? '▶ ' : ''}${text}`);
+      cell.title = text;
+      return cell;
+    };
+    const mapRow = () => el('div', 'display:flex;gap:4px;align-items:center;');
+    const removeButton = (onclick) => {
+      const button = el('button', BUTTON, '✕');
+      button.onclick = onclick;
+      return button;
+    };
+    const addButton = (onclick) => {
+      const button = el('button', BUTTON, '+');
+      button.onclick = onclick;
+      return button;
+    };
+
+    const partyMapRows = (recordings) => {
+      const all = loadPartyScripts();
+      const rows = Object.keys(all)
+        .sort((a, b) => PARTY_LABELS.indexOf(a) - PARTY_LABELS.indexOf(b))
+        .map((key) => {
+          const row = mapRow();
+          const value = scriptSelect(all[key].recId, recordings);
+          value.onchange = () => {
+            const map = loadPartyScripts();
+            if (!map[key]) { renderMap(); return; }
+            map[key] = { ...map[key], recId: value.value, at: Date.now() };
+            savePartyScripts(map);
+            renderMap();
+          };
+          row.append(keyCell(key, key === bossLink.party, 'width:48px;flex:none'), value,
+            removeButton(() => {
+              const map = loadPartyScripts();
+              delete map[key];
+              savePartyScripts(map);
+              renderMap();
+            }));
+          return row;
+        });
+      const add = mapRow();
+      const key = partySelect(bossLink.party || 'A1');
+      const value = scriptSelect('auto', recordings);
+      add.append(key, value, addButton(() => {
+        const map = loadPartyScripts();
+        if (map[key.value]) { mapMsg.textContent = `${key.value} đã có, sửa value ở trên`; return; }
+        map[key.value] = { recId: value.value, at: Date.now() };
+        savePartyScripts(map);
+        renderMap();
+      }));
+      return [...rows, el('div', 'border-top:1px solid #444;margin:2px 0;'), add];
+    };
+
+    const bossMapRows = (recordings) => {
+      const all = loadBossScripts();
+      const pin = (key, patch) => {
+        const map = loadBossScripts();
+        if (!map[key]) { renderMap(); return; }
+        map[key] = { ...map[key], ...patch, pinned: true, at: Date.now() };
+        saveBossScripts(map);
+        refresh();
+        renderMap();
+      };
+      const rows = Object.keys(all).sort().map((key) => {
+        const entry = all[key];
+        const row = mapRow();
+        const value = scriptSelect(entry.recId, recordings);
+        value.onchange = () => pin(key, { recId: value.value });
+        const party = partySelect(entry.party, '—');
+        party.onchange = () => pin(key, { party: party.value || null });
+        const cell = keyCell(key, key === bossLink.key, 'flex:1.3;min-width:0');
+        if (!entry.pinned) {
+          cell.style.color = key === bossLink.key ? '#9f9' : '#999';
+          cell.title = `${key} (tự nhớ, sửa để ghim)`;
+        }
+        row.append(cell, value, party, removeButton(() => {
+          const map = loadBossScripts();
+          delete map[key];
+          saveBossScripts(map);
+          refresh();
+          renderMap();
+        }));
+        return row;
+      });
+      const add = mapRow();
+      const key = el('input', `${FIELD}flex:1.3;min-width:0;`);
+      key.placeholder = 'Tên Lv120';
+      key.value = bossLink.key || '';
+      const current = el('button', BUTTON, 'hiện tại');
+      current.onclick = () => { key.value = bossLink.key || ''; };
+      const value = scriptSelect('auto', recordings);
+      const party = partySelect('', '—');
+      add.append(key, current, value, party, addButton(() => {
+        const name = key.value.trim();
+        const map = loadBossScripts();
+        if (!name) { mapMsg.textContent = 'nhập tên boss (Tên Lv120)'; return; }
+        if (map[name]) { mapMsg.textContent = `${name} đã có, sửa value ở trên`; return; }
+        map[name] = { recId: value.value, party: party.value || null, pinned: true, at: Date.now() };
+        saveBossScripts(map);
+        refresh();
+        renderMap();
+      }));
+      return [...rows, el('div', 'border-top:1px solid #444;margin:2px 0;'), add];
+    };
+
+    function renderMap() {
+      if (!mapRoot) return;
+      Object.entries(mapTabs).forEach(([name, button]) => {
+        button.style.background = name === mapTab ? '#2a6' : '#444';
+      });
+      const recordings = loadRecordings();
+      mapBody.replaceChildren(...(mapTab === 'party' ? partyMapRows(recordings) : bossMapRows(recordings)));
+    }
+
+    function toggleMap() {
+      if (mapRoot) {
+        mapRoot.remove();
+        mapRoot = null;
+        return;
+      }
+      mapRoot = el('div', 'position:fixed;top:6vh;left:50%;transform:translateX(-50%);'
+        + 'z-index:2147483647;width:min(520px,96vw);max-height:80vh;display:flex;flex-direction:column;'
+        + 'background:rgba(0,0,0,.94);color:#ddd;font:11px/1.35 Consolas,monospace;'
+        + 'border:1px solid #555;border-radius:4px;');
+      ['keydown', 'keyup', 'keypress'].forEach((type) =>
+        mapRoot.addEventListener(type, (event) => event.stopPropagation()));
+      const head = el('div', 'display:flex;gap:4px;align-items:center;padding:3px 6px;background:#222;');
+      head.append(el('span', 'flex:1;', 'Script map'));
+      [['party', 'Party'], ['boss', 'Boss']].forEach(([name, text]) => {
+        const button = el('button', BUTTON, text);
+        button.onclick = () => {
+          mapTab = name;
+          mapMsg.textContent = '';
+          renderMap();
+        };
+        mapTabs[name] = button;
+        head.append(button);
+      });
+      const close = el('button', BUTTON, '×');
+      close.onclick = () => toggleMap();
+      head.append(close);
+      mapBody = el('div', 'display:flex;flex-direction:column;gap:3px;padding:4px 6px;overflow:auto;');
+      const foot = el('div', 'padding:2px 6px 4px;');
+      foot.append(mapMsg, el('div', 'color:#888;',
+        'thứ tự: boss ghim (đúng party) > per-raid > boss tự nhớ > party'));
+      mapRoot.append(head, mapBody, foot);
+      document.body.appendChild(mapRoot);
+      mapMsg.textContent = '';
+      renderMap();
     }
 
     const refresh = () => {
@@ -855,9 +1107,17 @@
       ui.abilityPane.style.display = tab === 'ability' ? 'flex' : 'none';
       ui.loopPane.style.display = tab === 'loop' ? 'flex' : 'none';
       ui.scriptBox.style.display = control.mode === 'script' ? 'flex' : 'none';
-      ui.bossRow.style.display = bossLink.key ? 'flex' : 'none';
-      ui.bossText.textContent = `${bossLink.key} → ${bossLink.recName ?? 'chưa có script'}`;
-      ui.forgetButton.style.display = bossLink.recName != null ? '' : 'none';
+      ui.bossRow.style.display = bossLink.key || bossLink.party ? 'flex' : 'none';
+      const source = { pinned: ' (ghim)', raid: ' (per-raid)', party: ` (party ${bossLink.party})` }[
+        bossLink.bound?.source] || '';
+      ui.bossText.textContent = `${bossLink.key ?? '?'}${bossLink.party ? ` [${bossLink.party}]` : ''}`
+        + ` → ${bossLink.recName ?? 'chưa có script'}${source}`;
+      ui.forgetButton.style.display = bossLink.key && loadBossScripts()[bossLink.key] ? '' : 'none';
+      const context = `${bossLink.key}|${bossLink.party}`;
+      if (context !== mapContext) {
+        mapContext = context;
+        if (!mapRoot?.contains(document.activeElement)) renderMap();
+      }
       if (document.activeElement !== ui.lineInput) ui.lineInput.value = String(control.pointer + 1);
       ui.statusEl.textContent = status.text;
       ui.statusEl.style.color = status.error ? '#f77' : '#9f9';
@@ -879,7 +1139,7 @@
     };
 
     return {
-      ensure, refresh, selectLine, recordings: fillRecordings,
+      ensure, refresh, selectLine, recordings: fillRecordings, map: toggleMap,
       editorText(text) { if (ui) ui.editor.value = text; },
       // For a panel built before the quest loop section registered its mount.
       mountLoop() { if (ui) loopHooks.mount?.(ui.loopPane, ui.loopDot); },
@@ -1399,12 +1659,48 @@
   const releaseBossScript = () => {
     const bound = bossLink.bound;
     bossLink.bound = null;
-    if (bound?.prevMode && control.mode === 'script') setMode(bound.prevMode, { persist: false });
+    if (bound?.prevMode && control.mode === (bound.mode || 'script')) {
+      setMode(bound.prevMode, { persist: false });
+    }
   };
 
-  // Loads the boss's last script once per battle, so Load + Resume / Từ đầu in
-  // it stick, then remembers whichever saved script Script mode runs on it.
-  // Unsaved editor text is never replaced. Returns the state it read.
+  // Bound for the battle, so the mode in use before comes back after it.
+  // Unsaved editor text is never replaced: that battle runs Auto. Off (hand
+  // play) is left alone. source: 'pinned' | 'raid' | 'learned' | 'party'.
+  const applyPlan = (plan, battleId, token, label, source) => {
+    if (control.mode === 'off') return;
+    const recordings = loadRecordings();
+    const rec = plan.mode === 'script' ? recordings[plan.recId] : null;
+    let mode = rec?.text ? 'script' : 'auto';
+    if (mode === 'script' && control.text !== rec.text && control.text.trim()
+      && !Object.values(recordings).some((r) => r.text === control.text)) {
+      logLine(`${label}: editor có script chưa lưu, không thay bằng "${rec.name}" -> Auto`);
+      mode = 'auto';
+    }
+    bossLink.bound = {
+      battleId, mode, prevMode: control.mode === mode ? null : control.mode, source,
+      recId: mode === 'script' ? plan.recId : null, name: mode === 'script' ? rec.name : null
+    };
+    if (control.mode !== mode) {
+      setMode(mode, { persist: false });
+      self.lastSceneToken = token;
+    }
+    if (mode === 'script' && control.text !== rec.text) {
+      control.text = rec.text;
+      store.set('khAbility.script', control.text);
+      overlay.editorText(control.text);
+      control.pointer = 0;
+    }
+    const how = { pinned: 'boss ghim', raid: 'per-raid', learned: 'boss đã nhớ',
+      party: `party ${bossLink.party}` }[source] || source;
+    logLine(`${label}: ${how} -> ${mode === 'script' ? `"${rec.name}"` : 'Auto'}`);
+  };
+
+  // Once per battle, the first of: the boss's pinned entry (if its party is
+  // the one in use), the hoster's / Leecher's per-raid pick, the boss's
+  // learned entry, the party's entry. Load + Resume / Từ đầu in it then
+  // stick. Learns whichever saved script Script mode runs on the boss unless
+  // a pick loaded it. Returns the state it read.
   const pickBossScript = async (battleId, questType) => {
     // setMode clears the token, which would re-enter this battle after a Stop.
     const token = self.lastSceneToken;
@@ -1415,43 +1711,76 @@
     const key = bossKeyOf(state);
     bossLink.key = key;
     bossLink.recName = null;
-    if (!key) { overlay.refresh(); return state; }
+    bossLink.party = await battlePartyLabel(battleId);
+    // The hoster / Leecher learn quest_id -> boss key from this.
+    if (key) {
+      for (const provider of [window.khHost, window.khRaid]) {
+        try { provider?.noteBoss?.(battleId, key); } catch (_) { /* that script's bug */ }
+      }
+    }
+    // No picks while the quest loop runs (Auto only).
+    if (loopHooks.running()) { overlay.refresh(); return state; }
+    const label = key || `battle ${battleId}`;
     const recordings = loadRecordings();
     const links = loadBossScripts();
     const savedIdOf = (text) => Object.keys(recordings).find((id) => recordings[id].text === text);
-    if (links[key] && !recordings[links[key].recId]) {
+    const entry = key ? links[key] : null;
+    if (entry && !entry.pinned && !recordings[entry.recId]) {
       delete links[key];
       saveBossScripts(links);
       logLine(`${key}: script đã nhớ bị xóa, bỏ`);
     }
-    const picked = links[key] && recordings[links[key].recId];
-    if (picked && bossLink.bound?.battleId !== battleId && !loopHooks.running()) {
-      if (control.text !== picked.text && control.text.trim() && savedIdOf(control.text) == null) {
-        logLine(`${key}: editor có script chưa lưu, không thay bằng "${picked.name}"`);
-      } else {
-        bossLink.bound = { battleId, prevMode: control.mode === 'script' ? null : control.mode };
-        if (control.mode !== 'script') {
-          setMode('script', { persist: false });
-          self.lastSceneToken = token;
+    if (bossLink.bound?.battleId !== battleId) {
+      const pick = (() => {
+        if (entry?.pinned) {
+          const plan = entryPlan(entry, recordings);
+          if (!plan) logLine(`${key}: script đã ghim bị xóa, bỏ qua`);
+          else if (entry.party && entry.party !== bossLink.party) {
+            logLine(`${key}: sai party ${bossLink.party ?? '?'}, ghim cần ${entry.party}`);
+          } else return { plan, source: 'pinned' };
         }
-        if (control.text !== picked.text) {
-          control.text = picked.text;
-          store.set('khAbility.script', control.text);
-          overlay.editorText(control.text);
-          control.pointer = 0;
+        const raid = providerPlan(battleId);
+        if (raid) return { plan: raid, source: 'raid' };
+        const learned = entry && !entry.pinned ? entryPlan(links[key], recordings) : null;
+        if (learned) {
+          // Unsaved editor text stays and runs (no fallback to Auto here).
+          const text = recordings[learned.recId].text;
+          if (control.text !== text && control.text.trim() && savedIdOf(control.text) == null) {
+            logLine(`${key}: editor có script chưa lưu, không thay bằng "${learned.name}"`);
+            return null;
+          }
+          return { plan: learned, source: 'learned' };
         }
-        logLine(`${key}: load "${picked.name}"`);
-      }
+        const byParty = bossLink.party ? loadPartyScripts()[bossLink.party] : null;
+        if (byParty) {
+          const plan = entryPlan(byParty, recordings);
+          if (plan) return { plan, source: 'party' };
+          logLine(`party ${bossLink.party}: script bị xóa, bỏ qua`);
+        }
+        return null;
+      })();
+      if (pick) applyPlan(pick.plan, battleId, token, label, pick.source);
     }
-    if (control.mode === 'script') {
+    // Hosting cycles elements, so the editor holds some other boss's script: a
+    // boss with nothing picked runs Auto.
+    if (hostRunning() && control.mode === 'script' && bossLink.bound?.battleId !== battleId) {
+      bossLink.bound = { battleId, mode: 'auto', prevMode: 'script', source: 'host' };
+      setMode('auto', { persist: false });
+      self.lastSceneToken = token;
+      logLine(`${label}: chưa có script -> Auto`);
+    }
+    const bound = bossLink.bound?.battleId === battleId ? bossLink.bound : null;
+    if (key && control.mode === 'script' && !links[key]?.pinned) {
       const id = savedIdOf(control.text);
-      if (id != null && links[key]?.recId !== id) {
+      if (id != null && links[key]?.recId !== id
+        && (!bound || bound.source === 'learned' || bound.recId !== id)) {
         links[key] = { recId: id, at: Date.now() };
         saveBossScripts(links);
         logLine(`${key}: nhớ "${recordings[id].name}"`);
       }
     }
-    bossLink.recName = recordings[links[key]?.recId]?.name ?? null;
+    if (bound) bossLink.recName = bound.mode === 'script' ? bound.name : 'Auto';
+    else if (control.mode === 'script') bossLink.recName = recordings[savedIdOf(control.text)]?.name ?? null;
     overlay.refresh();
     return state;
   };
@@ -2802,18 +3131,30 @@
       // Nothing to press this long off battle: navigate back to the setup
       // screen.
       stallMs: 30000,
-      resumeAfterReload: true
+      resumeAfterReload: true,
+      // Error popup or dead connection held this long: reload, then walk back into
+      // the battle that was open.
+      errorReloadMs: 30000,
+      // More reloads than this inside reloadWindowMs stops the loop: on the Bypass
+      // DL tab a dead session comes back with every reload.
+      maxReloads: 3,
+      reloadWindowMs: 15 * 60000,
+      // After a reload, how long the re-entered battle has to show up before the
+      // loop takes the setup screen instead.
+      reenterWaitMs: 20000
     };
 
     // Same keys as the standalone, so Runs and an interrupted run carry over.
     // RUN_KEY: runs done so far, so a resume keeps counting.
     const RUN_KEY = 'khQuestLoop.running';
     const MAX_RUNS_KEY = 'khQuestLoop.maxRuns';
+    const FAST_KEY = 'khQuestLoop.fast';
 
     const loopState = {
       running: false, abort: false, phase: 'idle', busy: false,
       runs: 0, wins: 0, defeats: 0, defeatStreak: 0, refillsLeft: 0,
       stopReason: null, ap: '--',
+      fast: store.get(FAST_KEY) === '1',
       maxRunsSetting: (() => {
         const saved = Number(store.get(MAX_RUNS_KEY));
         return Number.isInteger(saved) && saved > 0 ? saved : 0;
@@ -2863,7 +3204,7 @@
     // The client makes /start, so this is the only way to see a run start or a
     // has_quest_in_progress refusal. apiAQuests is rebuilt per navigation:
     // re-armed every tick.
-    const lastStart = { seq: 0, seen: 0, questId: null, body: null };
+    const lastStart = { seq: 0, seen: 0, questId: null, questType: null, body: null };
 
     function watchQuestStarts() {
       const http = kh.createInstance('apiAQuests')._http;
@@ -2876,8 +3217,11 @@
         const out = post(req, mode);
         if (match) {
           const questId = Number(match[1]);
+          // Recorded body: { type: 'daily', a_party_id, support_a_summon_id, ... }.
+          const questType = typeof req === 'object' ? req?.json?.type ?? null : null;
           Promise.resolve(out).then((res) => {
             lastStart.questId = questId;
+            lastStart.questType = questType;
             lastStart.body = unwrap(res);
             lastStart.seq += 1;
           }, () => {});
@@ -2898,7 +3242,10 @@
       const navigate = proto.navigate;
       proto.navigate = function (route, params, ...rest) {
         try {
-          if (route === 'quest/q_002' && params?.q_002?.quest_id != null) {
+          // Only while running, and only this run's quest: armed at page load, it
+          // also saw story chapters and raids, and Start kept that quest.
+          if (route === 'quest/q_002' && params?.q_002?.quest_id != null && loopState.running
+              && (lastStart.questId == null || String(params.q_002.quest_id) === String(lastStart.questId))) {
             setupParams = Object.assign({}, params.q_002);
           }
         } catch (_) { /* never break the client's navigation */ }
@@ -3115,6 +3462,64 @@
       return null;
     };
 
+    // AP topped up by API before Retry / Go to Quest, as the hoster's ensureAp
+    // (/a_items?type=ap_gain, /a_items/{a_item_id}/use). The popup alone never
+    // refilled here; it stays as the fallback. quest_ap from /a_quests/{id}/check
+    // (recorded: quest_info.quest_ap, main 6, daily 8).
+    const questApCache = new Map();
+    const questAp = async (params) => {
+      const id = params?.quest_id;
+      const type = params?.quest_type ?? lastStart.questType;
+      if (id == null || !type) return null;
+      const key = `${type}:${id}`;
+      if (!questApCache.has(key)) {
+        const res = unwrap(await kh.createInstance('apiABattles')._http.get({
+          url: `/a_quests/${id}/check`, json: { type }
+        }));
+        const ap = Number(res?.quest_info?.quest_ap);
+        if (!Number.isFinite(ap)) return null;
+        questApCache.set(key, ap);
+      }
+      return questApCache.get(key);
+    };
+
+    // Retry and Go to Quest both ask within a run; AP only drops at the start.
+    let apOkAt = 0;
+
+    // null = enough AP (or unknown: left to the popup), else why not.
+    async function topUpAp(params) {
+      if (!LOOP_CONFIG.refillAp || Date.now() - apOkAt < 20000) return null;
+      try {
+        const cost = await questAp(params);
+        if (cost == null) return null;
+        let pts = await questPoints();
+        let items = null;
+        while ((pts.ap ?? 0) < cost) {
+          if (loopState.refillsLeft < 1) return `refill budget spent (AP ${pts.ap ?? '?'}/${cost})`;
+          items = items || unwrap(await kh.createInstance('apiAItems').getApGain())?.data || [];
+          const item = items.find((i) => LOOP_CONFIG.refillItemIds.includes(i.item_id) && i.num > 0);
+          if (!item) return `no Half Elixir left (AP ${pts.ap ?? '?'}/${cost})`;
+          await kh.createInstance('apiAItems').useItem(item.a_item_id, 1);
+          item.num -= 1;
+          loopState.refillsLeft -= 1;
+          const before = pts.ap ?? 0;
+          pts = await questPoints();
+          loopLog(`  refill: ${item.name}, AP ${before} -> ${pts.ap ?? '?'}, ${item.num} left`);
+          // Stale cache: the start check reads old AP and raises the popup
+          // anyway (hoster, recorded).
+          try { kh.createInstance('myselfInfoRepository').clearQuestPointCache(); } catch (_) {}
+          // AP didn't move: left to the popup rather than spending more.
+          if ((pts.ap ?? 0) <= before) { apOkAt = Date.now(); return null; }
+        }
+        loopState.ap = `${pts.ap ?? '--'}/${pts.max_ap ?? '--'}`;
+        renderStats();
+        apOkAt = Date.now();
+      } catch (err) {
+        loopLog(`  AP check failed: ${String(err).slice(0, 120)}`, 'err');
+      }
+      return null;
+    }
+
     // Lone blue_btn in a popup_base ("Item used", MVP/result): safe to press.
     // elem.py's OK.png.
     const pressAckPopup = () => {
@@ -3153,13 +3558,16 @@
     let retryWatch = null;   // { node, seenAt, pressedAt }
 
     // 'wait' while the screen settles or a press is still navigating.
-    const pressRetry = () => {
+    const pressRetry = async () => {
       const w = findVisibleWidget('btn_retry');
       if (!w || !enabled(w)) return null;
       const now = Date.now();
       if (retryWatch?.node !== w) retryWatch = { node: w, seenAt: now, pressedAt: 0 };
       if (now - Math.max(retryWatch.seenAt, lastActionAt) < LOOP_CONFIG.retryDelayMs) return 'wait';
       if (now - retryWatch.pressedAt < LOOP_CONFIG.retryRepressMs) return 'wait';
+      if (!underCap(w)) return null;
+      const short = await topUpAp(setupParamsFromScene() || setupParams);
+      if (short) { halt(`out of AP (${short})`); return null; }
       if (!pressCapped(w)) return null;
       retryWatch.pressedAt = now;
       return 'btn_retry';
@@ -3198,11 +3606,17 @@
     // which opens party_change with the remembered party; btn_blue = Go to Quest.
     const setupTouched = new Set();
 
-    const setupStep = () => {
+    const setupStep = async () => {
       const scene = runningScene();
       const delegate = scene?._delegate;
       const party = findVisibleWidget('party_change');
-      if (party) return pressCapped('btn_blue', party) ? 'party_change/btn_blue (Go to Quest)' : null;
+      if (party) {
+        const go = findVisibleWidget('btn_blue', party);
+        if (!go || !underCap(go)) return null;
+        const short = await topUpAp(setupParamsFromScene() || setupParams);
+        if (short) { halt(`out of AP (${short})`); return null; }
+        return pressCapped(go) ? 'party_change/btn_blue (Go to Quest)' : null;
+      }
 
       const key = scene?.__instanceId ?? scene;
       if (setupTouched.has(key)) return null;
@@ -3238,7 +3652,12 @@
         return;
       }
       loopState.runs += 1;
+      apOkAt = 0;
       if (loopState.running) store.set(RUN_KEY, String(loopState.runs));
+      if (setupParams && String(setupParams.quest_id) !== String(lastStart.questId)) {
+        setupParams = setupParamsFromScene();
+      }
+      rememberBattle(lastStart.body?.next_info?.id, null);
       loopLog(`run ${loopState.runs}: quest ${lastStart.questId} -> battle ${lastStart.body?.next_info?.id ?? '?'}`);
       renderStats();
     }
@@ -3247,6 +3666,7 @@
       const outcome = battleOutcome(battleId);
       if (!outcome || counted.has(String(battleId))) return outcome;
       counted.add(String(battleId));
+      if (String(readJson(BATTLE_KEY)?.battleId) === String(battleId)) store.del(BATTLE_KEY);
       if (outcome === 'win') { loopState.wins += 1; loopState.defeatStreak = 0; }
       else if (outcome === 'defeat') { loopState.defeats += 1; loopState.defeatStreak += 1; }
       loopLog(`  battle ${battleId}: ${outcome}`, outcome === 'defeat' ? 'err' : '');
@@ -3254,10 +3674,9 @@
       return outcome;
     }
 
-    // Story (main) and daily quests fight with no wait between abilities: set on
-    // the ability script's live CONFIG per battle, put back on any other battle
-    // and on stop. The descriptor is kept, so a Leecher getter survives.
-    const FAST_QUEST_TYPES = ['main', 'daily'];
+    // Fast: no wait between abilities while the loop runs. Set on the live
+    // CONFIG and put back on stop; the descriptor is kept, so a Leecher getter
+    // survives. Off by default: 0 ms fights got the account banned.
     let abilityDelaySaved = null;   // { cfg, desc }
     const setFastAbility = (on) => {
       const cfg = self.config;
@@ -3266,7 +3685,7 @@
         Object.defineProperty(cfg, 'abilityDelayMs', {
           configurable: true, enumerable: true, writable: true, value: 0
         });
-        loopLog('  ability delay: 0 (story/daily quest)');
+        loopLog('  ability delay: 0 (fast)');
       } else if (!on && abilityDelaySaved) {
         Object.defineProperty(abilityDelaySaved.cfg, 'abilityDelayMs', abilityDelaySaved.desc);
         abilityDelaySaved = null;
@@ -3280,8 +3699,9 @@
       if (battleSeen?.id !== battleId) {
         battleSeen = { id: battleId, outcomeAt: null };
         lastBattleId = battleId;
+        if (!counted.has(String(battleId))) rememberBattle(battleId, runningScene()?.getQuestType?.());
         setPhase(`battle ${battleId}`, true);
-        setFastAbility(FAST_QUEST_TYPES.includes(runningScene()?.getQuestType?.()));
+        setFastAbility(loopState.fast);
       }
       const outcome = recordOutcome(battleId);
       if (!outcome) {
@@ -3352,12 +3772,12 @@
       if (confirmed) return confirmed;
 
       if (onSetupScreen()) {
-        if (!setupParams) setupParams = setupParamsFromScene();
+        setupParams = setupParamsFromScene() || setupParams;
         setPhase('setup: supporter / party', true);
         return setupStep();
       }
 
-      const retry = pressRetry();
+      const retry = await pressRetry();
       // Popups only meanwhile: the result screen's own buttons are left alone.
       if (retry === 'wait') { setPhase('result: waiting to retry', true); return pressAdvanceCapped(false); }
       if (retry) { setPhase('result: retry', true); return retry; }
@@ -3409,11 +3829,177 @@
       }
     }
 
+    // ------------------------------------------------------- error recovery --
+
+    // Kept across a reload: the open battle, the setup params, recent reloads.
+    const BATTLE_KEY = 'khQuestLoop.battle';
+    const SETUP_KEY = 'khQuestLoop.setup';
+    const RELOADS_KEY = 'khQuestLoop.reloads';
+    const readJson = (k) => { try { return JSON.parse(store.get(k) || 'null'); } catch (_) { return null; } };
+    const writeJson = (k, v) => store.set(k, JSON.stringify(v));
+
+    // What the log's "run N: quest Q -> battle B" line says, kept for a reload.
+    function rememberBattle(battleId, questType) {
+      if (battleId == null || !loopState.running) return;
+      const prev = readJson(BATTLE_KEY) || {};
+      const same = String(prev.battleId) === String(battleId);
+      const body = lastStart.body;
+      const fromStart = String(body?.next_info?.id) === String(battleId);
+      writeJson(BATTLE_KEY, {
+        battleId,
+        aQuestId: fromStart ? body.a_quest_id : (same ? prev.aQuestId : null),
+        questId: fromStart ? lastStart.questId : (same ? prev.questId : null),
+        questType: questType ?? (fromStart ? lastStart.questType : null) ?? (same ? prev.questType : null),
+        optionId: fromStart ? body.option_id ?? null : (same ? prev.optionId : null),
+        at: Date.now()
+      });
+      if (setupParams) writeJson(SETUP_KEY, setupParams);
+    }
+
+    // Same texts as the Leecher. 401/440: "Session error / Connection failed",
+    // componentCache aborted_connection set, later requests unanswered. 408: "A
+    // server error occured", OK retries.
+    const ERROR_TEXT = /session error|connection failed|server error occur/i;
+    const errorPopup = () =>
+      visiblePopupNodes().find((p) => ERROR_TEXT.test(nodeTexts(p).join(' ')));
+    const connectionAborted = () => {
+      try { return !!kh.createInstance('componentCache').get('aborted_connection'); } catch (_) { return false; }
+    };
+    // Bypass DL (new_idea) opens app.html as its own tab, so this is the tab.
+    const topLevel = () => { try { return window.top === window; } catch (_) { return false; } };
+
+    let reloading = false;
+    function reloadGame(why) {
+      const now = Date.now();
+      const recent = (readJson(RELOADS_KEY) || []).filter((t) => now - t < LOOP_CONFIG.reloadWindowMs);
+      if (recent.length >= LOOP_CONFIG.maxReloads) {
+        halt(`still failing after ${recent.length} reloads (${why})${topLevel()
+          ? ' - session likely dead: reopen the game from Nutaku with Bypass DL' : ''}`);
+        return;
+      }
+      writeJson(RELOADS_KEY, recent.concat(now));
+      reloading = true;
+      loopLog(`reloading the ${topLevel() ? 'tab' : 'game'}: ${why}`, 'err');
+      // Without the #! route: booted on a route, the screen gets none of the params
+      // it was opened with and errors (recorded on the quest screens). Bypass DL
+      // hands the stored session over again on the fresh load.
+      const bare = location.pathname + location.search;
+      if (topLevel()) { location.replace(bare); return; }
+      // In the Nutaku frame the wrapper's own reload brings a fresh session; a
+      // cross-origin frame can't reload the tab.
+      try { kh.postMessage('reload'); } catch (_) { location.replace(bare); }
+      setTimeout(() => location.replace(bare), 15000);
+    }
+
+    // Last successful API response (any script's or the client's), on window so
+    // both loop copies share one hook. XHR and fetch both covered: which one the
+    // client's HttpConnection uses isn't recorded.
+    const API_URL = /\/v1\//;
+    function watchNetwork() {
+      if (window.__khNetWatch) return;
+      window.__khNetWatch = true;
+      window.__khNetOkAt = 0;
+      const ok = (url, status) => {
+        if (status >= 200 && status < 400 && API_URL.test(String(url || ''))) window.__khNetOkAt = Date.now();
+      };
+      const send = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.send = function (...args) {
+        try { this.addEventListener('loadend', () => ok(this.responseURL, this.status)); } catch (_) { /* never break a request */ }
+        return send.apply(this, args);
+      };
+      if (typeof window.fetch === 'function') {
+        const fetch = window.fetch;
+        window.fetch = function (...args) {
+          const out = fetch.apply(this, args);
+          out.then((res) => ok(res.url, res.status), () => {});
+          return out;
+        };
+      }
+    }
+
+    // The popup is modal for real taps only: the scripts press, navigate and fight
+    // through the client's API, so play went on under it (recorded, loop and
+    // hoster alike). A popup with API responses after it is a single failed
+    // request, often a script's own poll: OK (a 408's OK retries it). Only an
+    // error with no response for errorReloadMs reloads. Not loop actions: the loop
+    // counts every battle tick as one, and may be pressing the popup itself.
+    // Session error is left up: its OK posts "reload", which in the Nutaku frame
+    // reloads the game mid-battle.
+    let errorSince = 0;
+    let stalePressedAt = 0;
+    function watchErrors() {
+      if (!loopState.running || reloading) { errorSince = 0; return; }
+      const popup = errorPopup();
+      const aborted = connectionAborted();
+      if (!popup && !aborted) {
+        if (errorSince) loopLog('  error cleared, carrying on');
+        errorSince = 0;
+        return;
+      }
+      const text = popup ? nodeTexts(popup).join(' ') : '';
+      const what = popup ? `"${text.slice(0, 90)}"` : 'connection aborted';
+      const now = Date.now();
+      if (!errorSince) {
+        errorSince = now;
+        loopLog(`error: ${what} - reloading in ${Math.round(LOOP_CONFIG.errorReloadMs / 1000)}s if nothing moves under it`, 'err');
+        return;
+      }
+      const aliveAt = aborted ? 0 : window.__khNetOkAt || 0;
+      if (now - Math.max(errorSince, aliveAt) >= LOOP_CONFIG.errorReloadMs) { reloadGame(what); return; }
+      if (aliveAt <= errorSince || /session error/i.test(text) || now - stalePressedAt < 5000) return;
+      stalePressedAt = now;
+      const okBtn = ['blue_btn', 'btn_ok', 'btn_blue'].map((n) => findVisibleWidget(n, popup)).find(Boolean);
+      if (okBtn && pressWidget(okBtn)) loopLog(`  game still running under ${what} - pressed its OK`);
+    }
+
+    // After a reload: back into the battle the loop was in, as the client does with
+    // next_info after /start. If it doesn't come up, the setup screen's start is
+    // refused with has_quest_in_progress and the client walks in itself.
+    async function reenterBattle() {
+      const saved = readJson(BATTLE_KEY);
+      if (!saved?.battleId) return;
+      if (Date.now() - saved.at > 2 * 3600000) { store.del(BATTLE_KEY); return; }
+      const info = kh.createInstance('aQuestInfo');
+      await info.get(true);
+      const open = info.getInProgressQuest();
+      if (!open) {
+        loopLog(`  battle ${saved.battleId}: quest closed during the reload`);
+        store.del(BATTLE_KEY);
+        return;
+      }
+      if (saved.aQuestId != null && String(open.a_quest_id) !== String(saved.aQuestId)) {
+        loopLog(`  open quest ${open.a_quest_id} isn't battle ${saved.battleId}'s, not re-entering`, 'err');
+        store.del(BATTLE_KEY);
+        return;
+      }
+      const params = {
+        a_battle_id: saved.battleId,
+        option_id: saved.optionId ?? null,
+        a_quest_id: saved.aQuestId ?? open.a_quest_id,
+        quest_id: saved.questId ?? open.quest_id,
+        quest_type: saved.questType ?? open.type
+      };
+      loopLog(`  re-entering battle ${saved.battleId}`);
+      setPhase(`re-entering battle ${saved.battleId}`, true);
+      kh.createInstance('router').navigate(
+        'battle', params, Object.assign({ ignoreImplicitRoute: false }, params));
+      const deadline = Date.now() + LOOP_CONFIG.reenterWaitMs;
+      while (Date.now() < deadline && !loopState.abort) {
+        if (String(screenBattleId()) === String(saved.battleId)) return;
+        await sleep(500);
+      }
+      if (loopState.abort || !setupParams) return;
+      loopLog(`  battle ${saved.battleId} didn't come up - via the setup screen`, 'err');
+      navigateToSetup(setupParams);
+    }
+
     function halt(reason) {
       if (loopState.abort) return;
       loopState.stopReason = reason;
       loopState.abort = true;
       store.del(RUN_KEY);
+      store.del(BATTLE_KEY);
+      store.del(SETUP_KEY);
       loopLog(`stopping: ${reason}`, 'err');
     }
 
@@ -3441,10 +4027,16 @@
       store.set(RUN_KEY, String(loopState.runs));
       paint();
       renderStats();
-      if (!setupParams) setupParams = onSetupScreen() ? setupParamsFromScene() : null;
+      setupParams = onSetupScreen() ? setupParamsFromScene() : null;
+      if (resume && !setupParams) setupParams = readJson(SETUP_KEY);
       const target = LOOP_CONFIG.maxRuns > 0 ? `${LOOP_CONFIG.maxRuns} run(s)` : 'until Stop';
       loopLog(`loop started (${target})`);
       try {
+        if (resume) {
+          try { await reenterBattle(); } catch (err) {
+            loopLog(`  re-entering the battle failed: ${String(err).slice(0, 120)}`, 'err');
+          }
+        }
         await runLoop();
       } finally {
         setFastAbility(false);
@@ -3498,6 +4090,15 @@
           renderStats();
         }
       });
+      els.fast = el('button', BUTTON, 'Fast');
+      els.fast.title = 'No delay between abilities (0 s) while the loop runs';
+      // abilityDelayMs is read at every wait, so a mid-run toggle applies at once.
+      els.fast.onclick = () => {
+        loopState.fast = !loopState.fast;
+        store.set(FAST_KEY, loopState.fast ? '1' : '0');
+        if (loopState.running) setFastAbility(loopState.fast);
+        paint();
+      };
       els.go = el('button', BUTTON);
       els.go.onclick = () => (loopState.running ? stopLoop() : startLoop());
       els.copy = el('button', BUTTON, 'Copy log');
@@ -3513,7 +4114,7 @@
         + 'border-bottom:1px solid #444;');
       const top = el('div', 'display:flex;gap:5px;align-items:center;');
       top.append(el('span', label, 'AP'), els.ap, el('span', label, 'Runs'), els.runs,
-        el('span', 'flex:1;'), el('span', label, 'runs to do'), els.max, els.go);
+        el('span', 'flex:1;'), el('span', label, 'runs to do'), els.max, els.fast, els.go);
       const bottom = el('div', 'display:flex;gap:5px;align-items:center;');
       bottom.append(els.phase, els.copy);
       head.append(top, bottom, el('div', 'color:#777;',
@@ -3530,6 +4131,7 @@
       els.go.textContent = loopState.running ? 'Stop' : 'Start loop';
       els.go.style.background = loopState.running ? '#a33' : '#444';
       els.go.disabled = disabled;
+      els.fast.style.background = loopState.fast ? '#2a6' : '#444';
       els.dot.style.background = !loopState.running ? '#555'
         : loopState.busy ? '#c84' : '#2a6';
       els.phase.textContent = loopState.phase;
@@ -3605,6 +4207,8 @@
       setPhase('idle');
       try { watchQuestStarts(); } catch (_) { /* re-armed every tick */ }
       try { watchRouter(); } catch (_) { /* re-armed every tick */ }
+      watchNetwork();
+      setInterval(watchErrors, 1000);
       window.khQuestLoop = api;
       refreshPoints();
       if (LOOP_CONFIG.resumeAfterReload && store.get(RUN_KEY)) {
@@ -3619,11 +4223,11 @@
     return { ...api, init };
   })();
 
-  // Console: khAbility.exit() / buttons() / party(), record.start() / .stop() /
+  // Console: khAbility.exit() / buttons() / party() / map(), record.start() / .stop() /
   // .list(); khAbility.loop (also window.khQuestLoop) is the quest loop.
   window.khAbility = {
     loop: questLoop,
-    party: showParty,
+    party: showParty, map: () => overlay.map(),
     exit: exitBattle, press: pressAdvance, tap: clickCanvas,
     buttons: screenButtons, advance: () => advanceButtons().map((n) => n._name),
     record: {

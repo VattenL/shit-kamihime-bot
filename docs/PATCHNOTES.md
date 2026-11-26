@@ -1,5 +1,83 @@
 # Kamihime Ability Bypass - Patch Notes
 
+## Ability Script 1.19.0 / Raid Hoster 1.21.0 / Leecher 2.8.0
+
+- **Script map.** A new `Map` button on the panel opens a popup with two
+  tabs:
+  - **Party:** a script (or Auto) for each party, A1 to G12. It's used for
+    battles that nothing else picks a script for.
+  - **Boss:** a script and an optional party for each boss (`Name Lv120`).
+    The boss's own learned entries are listed too, greyed out.
+
+  Entries can be added, removed, or have their value changed. Keys are
+  fixed: to rename one, delete it and add it again. Any edit to a boss entry
+  pins it, and learning never overwrites a pinned entry.
+- **Pick order when a battle starts:**
+  1. Pinned boss entry. If the entry has a party and it's not the one in
+     use, it is skipped.
+  2. The hoster's / Leecher's per-raid pick.
+  3. Learned boss entry.
+  4. Party entry.
+  5. As before.
+
+  The party in use is read from `/a_parties/list` (`selected_order_number`)
+  and cached per battle.
+- **The hoster and Leecher pick the boss's party.** If the Map gives a boss
+  a party, they select it on the setup screen (`showPartySelectPopup`) or
+  send it in the API start/join. The boss name only exists inside a battle,
+  so they learn quest → boss from the first battle on each quest
+  (`khAbility.questBosses`). Until then they try the raid list's
+  `enemy_name` / `enemy_level` and log it if the guess turns out wrong.
+- Backups are now version 2 and include the party map. Version 1 backups
+  still restore.
+
+## Ability Script 1.18.1
+
+- **Quest loop refills AP again.** Before pressing Retry or Go to Quest the
+  loop compares AP with the quest's cost (`/a_quests/{id}/check`) and, if
+  short, uses Half Elixirs through the API the way the hoster does, then
+  clears the client's cached AP. The "Not enough AP!" popup is still
+  handled if it shows up anyway. With no Half Elixir left, or `maxRefills`
+  spent, the loop stops with "out of AP". The standalone Quest Loop is
+  unchanged.
+
+## Ability Script 1.18.0 / Raid Hoster 1.20.0 / Leecher 2.6.0
+
+- **Quest loop Fast button.** Story and daily quests no longer drop
+  `abilityDelayMs` to 0 on their own; the loop waits the configured delay
+  (1 s) unless Fast is on. Fast (green when on, remembered) sets 0 s for the
+  loop's battles, applies mid-run, and puts the delay back on Stop. The
+  standalone Quest Loop 1.1.8 just drops the auto 0 s.
+- **Quest loop recovers from errors.** Play often goes on under an error
+  popup (one failed request; the scripts don't tap, so the modal doesn't stop
+  them). While API calls keep answering, the loop presses the popup's OK and
+  carries on ("Session error" is left up: its OK reloads). An error with no
+  API response for 30 s, or a dead connection, reloads the game: the whole
+  tab on the Bypass DL tab (without the `#!` route, which errors on boot),
+  the game frame on Nutaku. The loop resumes,
+  walks back into the battle it was in, finishes it and carries on. Three
+  reloads in 15 min stop the loop (a dead session can't be fixed by a reload;
+  reopen the game from Nutaku). Standalone Quest Loop 1.2.0 does the same.
+- **Quest loop no longer drifts to another quest.** The way back to the setup
+  screen was taken from any q_002 navigation since page load, story chapters
+  included, and Start kept it. Now it's only the running quest's, refreshed
+  from the setup screen.
+- **Scripts per raid.** The hoster's panel has a "Scripts per raid" list,
+  grouped by boss level (one pick per group covers every element), with a
+  Host and a Leech column: default, Auto, or any saved recording. Hosted
+  battles follow the Host pick, battles the Leecher joins follow the Leech
+  pick, including the Leecher run started by leech on defeat. A pick beats
+  the boss's remembered script; the mode in use before comes back after the
+  battle. Unsaved editor text is never replaced (that battle runs Auto).
+- **High raids.** The hoster can host `is_highraid` raids (no daily count,
+  limited by their item). Off by default: each start spends a Demon Pillar.
+  "Include high raids" on the panel turns it on and is remembered. Raids
+  whose required item (Mechani Codes, Demon Pillar) is short are skipped as
+  "missing item".
+- **No DMM copy.** `kamihime_ability_script.dmm.user.js` is gone; the main
+  script already matches `r.kamihimeproject.net`. Remove the DMM copy from
+  Tampermonkey.
+
 ## Ability Script 1.17.0
 
 - **Backup / Restore of saved scripts.** A new row on the panel moves every

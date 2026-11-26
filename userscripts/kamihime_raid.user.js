@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kamihime Leecher
 // @namespace    local.kamihime.tools
-// @version      2.4.0
+// @version      2.8.0
 // @description  Joins raid requests from the regular tab by driving the real screens (q_006 -> q_009 -> battle), keeps up to the server limit (5) in flight and claims their results. Userscript port of bots/screen/raid.py.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/top/app.html*
@@ -139,7 +139,8 @@
     // After a session error the client leaves every request unanswered.
     apiTimeoutMs: 30000,
     // While running, the ability script's abilityDelayMs / afterAttackDelayMs
-    // become a fresh random value in this range at every read.
+    // become a fresh random value in this range at every read. Set from the
+    // panel (kept in localStorage).
     abilityDelayMinMs: 3000,
     abilityDelayMaxMs: 6700,
     // Start again after a reload (error popup OK, errorsBeforeReload). A Stop
@@ -156,7 +157,10 @@
     inBattle: false, battleId: null,
     // null until the list was asked for; false once it failed.
     apiList: null,
-    errors: 0, stuck: 0
+    errors: 0, stuck: 0,
+    // byHost: started by the hoster (never resumed after a reload). drain:
+    // stop once out of battle.
+    byHost: false, drain: false
   };
   const els = {};
 
@@ -201,6 +205,8 @@
   const partyList = async () => (await httpGet('/a_parties/list'))?.a_party_ids || [];
   const supporters = async (elementType) =>
     (await httpGet('/a_summons/supporters', { element_type: elementType }))?.data || [];
+  // Only for the priority picker's raid names.
+  const raidQuests = async () => await httpGet('/a_quests', { type: 'raid' });
 
   // The client's methods also call Monitor.checkPath(n); a raw GET skips it.
   // -> { data, max_record_count, unverified_battle_exist, history_battle_exist,
@@ -263,6 +269,86 @@
   // has_unconfirmed_battle, does_not_have_enough_bp, challenge_limit_reached*).
   const lastJoin = { battleId: null, body: null };
   const resetLastJoin = () => { lastJoin.battleId = null; lastJoin.body = null; };
+
+  // ------------------------------------------------------- battle scripts --
+
+  // Per-raid picks for leeched battles, by quest_id: 'auto' or a saved
+  // recording's id (khAbility.recordings). Set in the hoster's "Scripts per
+  // raid" Leech column. The battle state carries no quest_id, so the request
+  // list's a_battle_id -> quest_id is remembered as it is read.
+  const PLANS_KEY = 'khRaid.scriptPlans';
+  const readMap = (key) => {
+    try { return JSON.parse(localStorage.getItem(key) || '{}') || {}; } catch (_) { return {}; }
+  };
+  const questOfBattle = new Map();
+  const noteQuests = (entries) => entries.forEach((e) => {
+    if (e.a_battle_id != null && e.quest_id != null) questOfBattle.set(String(e.a_battle_id), e.quest_id);
+  });
+
+  // Party per boss, from the ability script's Map (khAbility.bossScripts[key]
+  // .party). The key (enemy name + level) only exists in battle, so it is
+  // learned per quest as the ability script engages (noteBoss) into
+  // khAbility.questBosses, shared with the hoster. Until then the request
+  // row's enemy_name / enemy_level are tried.
+  const QUEST_BOSSES_KEY = 'khAbility.questBosses';
+  const bossGuess = (entry) =>
+    (entry?.enemy_name ? `${entry.enemy_name} Lv${entry.enemy_level ?? '?'}` : null);
+  const guesses = new Map();
+  const noteBoss = (battleId, key) => {
+    const questId = questOfBattle.get(String(battleId));
+    if (!key || questId == null) return;
+    const all = readMap(QUEST_BOSSES_KEY);
+    if (all[questId] === key) return;
+    all[questId] = key;
+    store.set(QUEST_BOSSES_KEY, JSON.stringify(all));
+    const guess = guesses.get(questId);
+    log(`  quest ${questId} is ${key}${guess && guess !== key ? ` (raid list said ${guess})` : ''}`);
+  };
+  // Grid index in /a_parties/list's a_party_ids: 12 per group A-G.
+  const parseParty = (label) => {
+    const m = String(label || '').trim().toUpperCase().match(/^([A-G])(\d{1,2})$/);
+    const slot = m ? Number(m[2]) : 0;
+    return m && slot >= 1 && slot <= 12
+      ? { label: `${m[1]}${slot}`, index: (m[1].charCodeAt(0) - 65) * 12 + slot - 1 } : null;
+  };
+  // -> { id, label, key }, or null to keep the party the client opens on.
+  const partyForEntry = async (entry) => {
+    if (entry?.quest_id == null) return null;
+    const guess = bossGuess(entry);
+    if (guess) guesses.set(entry.quest_id, guess);
+    const key = readMap(QUEST_BOSSES_KEY)[entry.quest_id] || guess;
+    const want = parseParty(key ? readMap('khAbility.bossScripts')[key]?.party : null);
+    if (!want) return null;
+    const id = (await partyList())[want.index];
+    if (id == null) {
+      log(`  party ${want.label} for ${key} is empty - keeping the default`, 'err');
+      return null;
+    }
+    return { id, label: want.label, key };
+  };
+
+  // Asked by the ability script as it engages a battle (window.khRaid.planFor):
+  // { mode: 'auto' } | { mode: 'script', recId, name } | null.
+  const planned = new Map();
+  const planFor = (battleId) => {
+    if (battleId == null || !state.running) return null;
+    const id = String(battleId);
+    if (planned.has(id)) return planned.get(id);
+    const questId = questOfBattle.get(id);
+    if (questId == null) return null;
+    const choice = readMap(PLANS_KEY)[questId];
+    let plan = null;
+    if (choice === 'auto') {
+      plan = { mode: 'auto' };
+    } else if (choice) {
+      const rec = readMap('khAbility.recordings')[choice];
+      if (rec?.text) plan = { mode: 'script', recId: choice, name: rec.name || choice };
+      else log(`  quest ${questId}: its script is no longer saved - default`, 'err');
+    }
+    planned.set(id, plan);
+    if (plan) log(`  battle ${id}: ${plan.mode === 'script' ? `script "${plan.name}"` : 'Auto'}`);
+    return plan;
+  };
 
   // Singletons are rebuilt on navigation: re-arm before every join.
   function watchJoins() {
@@ -349,13 +435,31 @@
 
   const hpFraction = (e) => ((e.enemy_hp && e.enemy_max) ? (e.enemy_hp / e.enemy_max) : 1);
 
+  // Up to 3 quest_ids, highest first, set in the panel's Raid priority box.
+  // A joinable row of one beats CONFIG.pick.
+  const PRIORITY_KEY = 'khRaid.priority';
+  const PRIORITY_SLOTS = 3;
+  const readPriority = () => {
+    try {
+      const list = JSON.parse(localStorage.getItem(PRIORITY_KEY) || '[]');
+      return Array.isArray(list) ? list.filter((q) => q != null && q !== '').map(String) : [];
+    } catch (_) { return []; }
+  };
+  const priorityOf = (e) => {
+    const i = readPriority().indexOf(String(e?.quest_id));
+    return i < 0 ? null : i + 1;
+  };
+
   // raid.py: click_specific_occurrence(bp.png, index_to_click=count). Clamped:
   // the list is often shorter than the index.
   const pickTarget = (list, inFlight) => {
     if (!list.length) return null;
-    if (CONFIG.pick === 'weakest') {
-      return list.slice().sort((a, b) => hpFraction(a) - hpFraction(b))[0];
+    const byHp = (rows) => rows.slice().sort((a, b) => hpFraction(a) - hpFraction(b))[0];
+    for (const questId of readPriority()) {
+      const rows = list.filter((e) => String(e.quest_id) === questId);
+      if (rows.length) return CONFIG.pick === 'weakest' ? byHp(rows) : rows[0];
     }
+    if (CONFIG.pick === 'weakest') return byHp(list);
     return list[Math.min(inFlight, list.length - 1)];
   };
 
@@ -931,6 +1035,12 @@
     if (!row) return rows.length ? 'row-not-drawn' : 'no-rows';
     if (row.record.is_joined) return 'already-joined';
 
+    let wanted = null;
+    try { wanted = await partyForEntry(row.record); } catch (err) {
+      log(`  party lookup failed: ${String(err).slice(0, 80)}`, 'err');
+    }
+    if (wanted) log(`  party ${wanted.label} (${wanted.key})`);
+
     await settle();
     const delegate = runningScene()._delegate;
     lastConfirmPopup = null;
@@ -961,11 +1071,11 @@
     }
     if (state.abort) return 'aborted';
     if (!onSetupScreen()) return syncBattleFlag() ? 'in-battle' : 'no-setup-screen';
-    return await joinFromSetupScreen();
+    return await joinFromSetupScreen(wanted?.id ?? null);
   }
 
   // q_009 for a join is q_009 for a host with target 'raid' (_startRaid).
-  async function joinFromSetupScreen() {
+  async function joinFromSetupScreen(partyId = null) {
     const delegate = runningScene()?._delegate;
     if (typeof delegate?._touchSupportSummonPanel !== 'function') return 'not-on-setup';
 
@@ -984,7 +1094,16 @@
     const panel = panels[pick];
     await settle();
     try { delegate.supportSummonTabElementType = controller.getSeletedTabIndex(); } catch (_) { /* keep */ }
-    delegate._touchSupportSummonPanel(panel, panel.getUserData());
+    // The touch is selectSupporter + showPartySelectPopup(), which opens on the
+    // quest's previous_a_party_id; showPartySelectPopup takes a party id (as
+    // in the seraph script), so a wanted party goes in there.
+    if (partyId != null && typeof delegate.showPartySelectPopup === 'function'
+      && typeof delegate._getSupporterSelectionController === 'function') {
+      delegate._getSupporterSelectionController().selectSupporter(panel.getUserData());
+      delegate.showPartySelectPopup(partyId);
+    } else {
+      delegate._touchSupportSummonPanel(panel, panel.getUserData());
+    }
     noteAction();
     log(`  support summon #${pick} of ${panels.length}: ${supporterLabel(records[pick])}`);
     await sleep(CONFIG.walkStepDelayMs);
@@ -1290,6 +1409,7 @@
     try {
       entries = entriesOf(await raidRequests());
       state.apiList = true;
+      noteQuests(entries);
     } catch (err) {
       if (state.apiList !== false) {
         log(`raid list API unavailable (${String(err).slice(0, 100)}); using the drawn rows`, 'err');
@@ -1337,6 +1457,11 @@
       if (!await leaveResultScreen() && !onRaidList()) await navigateToRaidList();
       return CONFIG.stepDelayMs;
     }
+    if (state.drain) {
+      log("stopping: the hoster's raid is over");
+      stop();
+      return 0;
+    }
 
     // raid.py: unconfirmed.png + batch_check.png. Frees slots, and
     // _touchRaidPanel refuses while one is pending.
@@ -1360,7 +1485,8 @@
       const hp = target.enemy_max ? (100 * target.enemy_hp / target.enemy_max).toFixed(1) : '?';
       log(`target: Lv${target.enemy_level ?? '?'} ${target.enemy_name ?? '?'}`
         + ` battle=${target.a_battle_id} bp=${target.battle_bp ?? '?'} hp=${hp}%`
-        + ` left=${target.time_left ?? '?'}`);
+        + ` left=${target.time_left ?? '?'}`
+        + (priorityOf(target) ? ` (priority ${priorityOf(target)})` : ''));
       const bp = await ensureBp(target.battle_bp ?? 0, budget);
       if (target.battle_bp != null && bp < target.battle_bp) {
         setPhase(`BP ${bp} < ${target.battle_bp}, waiting`);
@@ -1404,6 +1530,14 @@
     const episode = (target.episodes || [{}])[0];
     const element = episode?.previous_support_summon_element_type ?? target.recommended_element_type;
     const p = joinParams(target, await supporters(element), account.partyIds);
+    let wanted = null;
+    try { wanted = await partyForEntry(target); } catch (err) {
+      log(`  party lookup failed: ${String(err).slice(0, 80)}`, 'err');
+    }
+    if (wanted) {
+      log(`  party ${wanted.label} (${wanted.key})`);
+      p.partyId = wanted.id;
+    }
     if (!p.battleId || p.summonId == null || p.partyId == null) {
       log(`  incomplete join params ${JSON.stringify(p)}, skipping`, 'err');
       return CONFIG.listIdleMs;
@@ -1517,13 +1651,18 @@
     }
   }
 
-  async function start() {
+  // byHost: the hoster's leech-on-defeat. No RUN_KEY, so a reload ends it.
+  async function start({ byHost = false } = {}) {
     if (state.running) return;
     if (!apiReady()) {
       log('game not ready in this frame', 'err');
       return;
     }
-    store.set(RUN_KEY, '1');
+    if (byHost) log('started by the raid hoster');
+    else store.set(RUN_KEY, '1');
+    state.byHost = byHost;
+    state.drain = false;
+    planned.clear();
     state.running = true;
     state.abort = false;
     state.errors = 0;
@@ -1542,6 +1681,8 @@
       restoreAbility();
       state.running = false;
       state.abort = false;
+      state.byHost = false;
+      state.drain = false;
       els.go.textContent = 'Start Running';
       els.go.classList.remove('stop');
       els.dot.classList.remove('on', 'busy');
@@ -1554,6 +1695,13 @@
     state.abort = true;
     store.del(RUN_KEY);
     log(reason ? `stopping: ${reason}` : 'stopping after the current step...', reason ? 'err' : '');
+  }
+
+  // Finish the battle in progress, then stop before the next join.
+  function stopWhenIdle() {
+    if (!state.running) return;
+    state.drain = true;
+    log('will stop after the current battle');
   }
 
   // -------------------------------------------------------------------- UI --
@@ -1604,6 +1752,8 @@
     #kh-raid .log div { white-space: pre-wrap; word-break: break-word; }
     #kh-raid .log .err { color: #f77; }
     #kh-raid .log .ok { color: #9f9; }
+    #kh-raid details.prio summary { color: #aaa; cursor: pointer; }
+    #kh-raid .prio-list select { width: 100%; margin: 1px 0; }
   `;
 
   const store = {
@@ -1611,6 +1761,33 @@
     set(key, value) { try { localStorage.setItem(key, value); } catch (_) {} },
     del(key) { try { localStorage.removeItem(key); } catch (_) {} }
   };
+
+  // Read live by slowAbility's getter: a change applies at the next delay.
+  const DELAY_KEY = 'khRaid.abilityDelay';
+  function loadDelay() {
+    try {
+      const saved = JSON.parse(store.get(DELAY_KEY) || 'null');
+      if (saved && Number.isFinite(saved.min) && Number.isFinite(saved.max)
+          && saved.min >= 0 && saved.max >= saved.min) {
+        CONFIG.abilityDelayMinMs = saved.min;
+        CONFIG.abilityDelayMaxMs = saved.max;
+      }
+    } catch (_) { /* defaults */ }
+  }
+  function saveDelay() {
+    const min = Math.round(Number(els.dmin.value) * 1000);
+    const max = Math.round(Number(els.dmax.value) * 1000);
+    if (!Number.isFinite(min) || !Number.isFinite(max) || min < 0 || max < min) {
+      els.dmin.value = CONFIG.abilityDelayMinMs / 1000;
+      els.dmax.value = CONFIG.abilityDelayMaxMs / 1000;
+      log('ability delay: need 0 <= min <= max', 'err');
+      return;
+    }
+    CONFIG.abilityDelayMinMs = min;
+    CONFIG.abilityDelayMaxMs = max;
+    store.set(DELAY_KEY, JSON.stringify({ min, max }));
+    log(`ability delay: random ${min / 1000}-${max / 1000}s`);
+  }
 
   // As the ability script's panel: drag by the header (pointer capture keeps
   // moves coming when the cursor outruns it), double-click to go back to the
@@ -1700,6 +1877,10 @@
           Party wiped: leave the raid and join the next</label>
         <label class="opt"><input type="checkbox" class="weakest">
           Join the weakest raid instead of row #(in flight)</label>
+        <details class="prio"><summary>Raid priority</summary><div class="prio-list"></div></details>
+        <label class="opt">Ability delay (s): min <input type="number" class="dmin"
+          min="0" step="0.1" style="width:52px"> max <input type="number" class="dmax"
+          min="0" step="0.1" style="width:52px"></label>
         <div class="btns"><button class="go">Start Running</button>
           <button class="confirm">Claim results</button>
           <button class="leave">Leave battle -&gt; raid list</button>
@@ -1724,6 +1905,11 @@
       screens: root.querySelector('.screens'),
       hold: root.querySelector('.hold'),
       weakest: root.querySelector('.weakest'),
+      prio: root.querySelector('.prio'),
+      prioSummary: root.querySelector('.prio summary'),
+      prioList: root.querySelector('.prio-list'),
+      dmin: root.querySelector('.dmin'),
+      dmax: root.querySelector('.dmax'),
       go: root.querySelector('.go'),
       confirm: root.querySelector('.confirm'),
       leave: root.querySelector('.leave'),
@@ -1754,6 +1940,12 @@
     els.hold.onchange = () => { CONFIG.leaveOnHold = els.hold.checked; };
     els.weakest.checked = CONFIG.pick === 'weakest';
     els.weakest.onchange = () => { CONFIG.pick = els.weakest.checked ? 'weakest' : 'positional'; };
+    els.prio.addEventListener('toggle', () => { if (els.prio.open) loadPriorityQuests(); });
+    renderPriority();
+    loadDelay();
+    els.dmin.value = CONFIG.abilityDelayMinMs / 1000;
+    els.dmax.value = CONFIG.abilityDelayMaxMs / 1000;
+    els.dmin.onchange = els.dmax.onchange = saveDelay;
 
     // raid.py's space/esc belong to the game in a browser.
     window.addEventListener('keydown', (e) => {
@@ -1761,6 +1953,87 @@
       if (e.code === 'KeyX') { e.preventDefault(); stop(); }
       if (e.code === 'Space') { e.preventDefault(); if (state.running) stop(); else start(); }
     }, true);
+  }
+
+  // Raid quests by element tab, as /a_quests?type=raid keys them (4 dark,
+  // 5 light, 8 phantom; 6 untabbed leftovers skipped).
+  const ELEMENT_NAMES = { 0: 'fire', 1: 'water', 2: 'wind', 3: 'thunder', 4: 'dark', 5: 'light', 8: 'phantom' };
+  let priorityQuests = [];
+  async function loadPriorityQuests() {
+    let payload = null;
+    try { payload = await raidQuests(); } catch (err) {
+      log(`raid quest list unavailable: ${String(err).slice(0, 100)}`, 'err');
+      return;
+    }
+    const lists = payload?.raid_quest_lists || {};
+    if (!Object.keys(lists).length) log('raid quest list came back empty', 'err');
+    priorityQuests = Object.keys(lists)
+      .filter((key) => ELEMENT_NAMES[Number(key)] !== undefined)
+      .flatMap((key) => (lists[key]?.data || [])
+        .filter((q) => q && q.quest_id != null)
+        .map((q) => {
+          const lv = q.raid_info?.enemy_level;
+          const level = lv != null ? `Lv${lv}` : `rank ${q.limit_info?.rank ?? '?'}`;
+          const group = `${level}${q.difficulty ? ` ${q.difficulty}` : ''}${q.is_highraid ? ' high' : ''}`;
+          return {
+            id: String(q.quest_id),
+            group,
+            high: q.is_highraid === true,
+            n: Number(lv ?? q.limit_info?.rank) || 0,
+            label: `${ELEMENT_NAMES[Number(key)]} ${q.raid_info?.enemy_name || q.title || `quest ${q.quest_id}`}`
+          };
+        }));
+    renderPriority();
+  }
+
+  function renderPriority() {
+    // Only an open dropdown; the summary takes focus when the box is opened.
+    if (!els.prioList || els.prioList.contains(document.activeElement)) return;
+    const prio = readPriority();
+    const groups = new Map();
+    priorityQuests.slice()
+      .sort((a, b) => (a.high - b.high) || (b.n - a.n))
+      .forEach((q) => {
+        if (!groups.has(q.group)) groups.set(q.group, []);
+        groups.get(q.group).push(q);
+      });
+    const nameOf = (id) => {
+      const q = priorityQuests.find((x) => x.id === id);
+      return q ? `${q.group} ${q.label}` : `quest ${id}`;
+    };
+    const picks = [];
+    for (let slot = 0; slot < PRIORITY_SLOTS; slot += 1) {
+      const current = prio[slot] || '';
+      const pick = document.createElement('select');
+      const add = (val, text, parent = pick) => {
+        const option = document.createElement('option');
+        option.value = val;
+        option.textContent = text;
+        parent.appendChild(option);
+      };
+      add('', `${slot + 1}. --`);
+      for (const [label, quests] of groups) {
+        const og = document.createElement('optgroup');
+        og.label = label;
+        quests.forEach((q) => add(q.id, `${slot + 1}. ${q.group} ${q.label}`, og));
+        pick.appendChild(og);
+      }
+      if (current && !priorityQuests.some((q) => q.id === current)) add(current, `${slot + 1}. ${nameOf(current)}`);
+      pick.value = current;
+      pick.onchange = () => {
+        const next = Array.from({ length: PRIORITY_SLOTS }, (_, i) => prio[i] || '');
+        next[slot] = pick.value;
+        // A raid sits in one slot only; the slots close up.
+        const out = next.filter((v, i) => v && next.indexOf(v) === i);
+        store.set(PRIORITY_KEY, JSON.stringify(out));
+        log(`raid priority: ${out.length ? out.map((v, i) => `${i + 1}. ${nameOf(v)}`).join(', ') : 'off'}`);
+        pick.blur();
+        renderPriority();
+      };
+      picks.push(pick);
+    }
+    els.prioList.replaceChildren(...picks);
+    els.prioSummary.textContent = `Raid priority (${prio.length ? `${prio.length} set` : 'off'}, else list order)`;
   }
 
   function checkWarning() {
@@ -1882,10 +2155,10 @@
     setInterval(() => { try { watchErrors(); } catch (_) { /* next round */ } }, 2000);
 
     window.khRaid = {
-      start, stop, refresh, CONFIG, state,
+      start, stop, stopWhenIdle, refresh, CONFIG, state,
       raidRequests, joinInfo, unverifiedResults, claimPendingResults, joinBattle,
       questPoints, supporters, partyList, me, entriesOf, joinableEntries,
-      pickTarget, joinParams, ensureBp,
+      pickTarget, joinParams, ensureBp, planFor, noteBoss, partyForEntry,
       joinViaScreens, joinFromSetupScreen, raidRows, listRows, openRaidList, showRegularTab,
       supporterPanels, onSetupScreen, onRaidList, onResultScreen, pressStartConfirm,
       inspectScene, dumpPopups, waitForBattle, raidSecondsLeft, leaveBattleToRaidList,
@@ -1906,6 +2179,7 @@
     } catch (err) {
       log(`could not read account data: ${String(err).slice(0, 120)}`, 'err');
     }
+    await loadPriorityQuests();
     if (resuming) {
       log('resuming the run that was going before the reload');
       start();

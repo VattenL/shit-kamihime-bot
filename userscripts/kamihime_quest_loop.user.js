@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kamihime Quest Loop
 // @namespace    local.kamihime.tools
-// @version      1.1.7
+// @version      1.2.0
 // @description  Re-runs the same quest until Stop is pressed, walking the real screens (result -> Retry -> supporter -> Go to Quest -> battle). Userscript port of elem.py.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
 // @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
@@ -69,7 +69,17 @@
     // screen with the params recorded from the last real navigation there.
     stallMs: 30000,
     // Resume after a page reload if the loop was running when the page went.
-    resumeAfterReload: true
+    resumeAfterReload: true,
+    // Error popup or dead connection held this long: reload, then walk back into
+    // the battle that was open.
+    errorReloadMs: 30000,
+    // More reloads than this inside reloadWindowMs stops the loop: on the Bypass
+    // DL tab a dead session comes back with every reload.
+    maxReloads: 3,
+    reloadWindowMs: 15 * 60000,
+    // After a reload, how long the re-entered battle has to show up before the
+    // loop takes the setup screen instead.
+    reenterWaitMs: 20000
   };
 
   // Holds the runs done so far while the loop is running, so a resume after a
@@ -151,7 +161,7 @@
   // run actually started, and the only place a has_quest_in_progress refusal
   // shows up. apiAQuests is rebuilt on every navigation, which drops the hook,
   // so it is re-armed every tick (cheap: a flag on the instance).
-  const lastStart = { seq: 0, seen: 0, questId: null, body: null };
+  const lastStart = { seq: 0, seen: 0, questId: null, questType: null, body: null };
 
   function watchQuestStarts() {
     const http = kh.createInstance('apiAQuests')._http;
@@ -164,8 +174,11 @@
       const out = post(req, mode);
       if (match) {
         const questId = Number(match[1]);
+        // Recorded body: { type: 'daily', a_party_id, support_a_summon_id, ... }.
+        const questType = typeof req === 'object' ? req?.json?.type ?? null : null;
         Promise.resolve(out).then((res) => {
           lastStart.questId = questId;
+          lastStart.questType = questType;
           lastStart.body = unwrap(res);
           lastStart.seq += 1;
         }, () => {});
@@ -188,7 +201,10 @@
     const navigate = proto.navigate;
     proto.navigate = function (route, params, ...rest) {
       try {
-        if (route === 'quest/q_002' && params?.q_002?.quest_id != null) {
+        // Only while running, and only this run's quest: armed at page load, it
+        // also saw story chapters and raids, and Start kept that quest.
+        if (route === 'quest/q_002' && params?.q_002?.quest_id != null && state.running
+            && (lastStart.questId == null || String(params.q_002.quest_id) === String(lastStart.questId))) {
           setupParams = Object.assign({}, params.q_002);
         }
       } catch (_) { /* never break the client's navigation */ }
@@ -575,6 +591,10 @@
     }
     state.runs += 1;
     if (state.running) store.set(RUN_KEY, String(state.runs));
+    if (setupParams && String(setupParams.quest_id) !== String(lastStart.questId)) {
+      setupParams = setupParamsFromScene();
+    }
+    rememberBattle(lastStart.body?.next_info?.id, null);
     log(`run ${state.runs}: quest ${lastStart.questId} -> battle ${lastStart.body?.next_info?.id ?? '?'}`, 'ok');
     renderStats();
   }
@@ -584,32 +604,13 @@
     const outcome = battleOutcome(battleId);
     if (!outcome || counted.has(String(battleId))) return outcome;
     counted.add(String(battleId));
+    if (String(readJson(BATTLE_KEY)?.battleId) === String(battleId)) store.del(BATTLE_KEY);
     if (outcome === 'win') { state.wins += 1; state.defeatStreak = 0; }
     else if (outcome === 'defeat') { state.defeats += 1; state.defeatStreak += 1; }
     log(`  battle ${battleId}: ${outcome}`, outcome === 'win' ? 'ok' : (outcome === 'defeat' ? 'err' : ''));
     renderStats();
     return outcome;
   }
-
-  // Story (main) and daily quests fight with no wait between abilities: set on
-  // the ability script's live CONFIG per battle, put back on any other battle
-  // and on stop. The descriptor is kept, so a Leecher getter survives.
-  const FAST_QUEST_TYPES = ['main', 'daily'];
-  let abilityDelaySaved = null;   // { cfg, desc }
-  const setFastAbility = (on) => {
-    const cfg = abilityState()?.config;
-    if (on && cfg && !abilityDelaySaved) {
-      abilityDelaySaved = { cfg, desc: Object.getOwnPropertyDescriptor(cfg, 'abilityDelayMs') };
-      Object.defineProperty(cfg, 'abilityDelayMs', {
-        configurable: true, enumerable: true, writable: true, value: 0
-      });
-      log('  ability delay: 0 (story/daily quest)');
-    } else if (!on && abilityDelaySaved) {
-      Object.defineProperty(abilityDelaySaved.cfg, 'abilityDelayMs', abilityDelaySaved.desc);
-      abilityDelaySaved = null;
-      log('  ability delay restored');
-    }
-  };
 
   // In a battle scene the ability script does the fighting and walks the
   // finished battle out itself; this only records the outcome and, if the
@@ -618,8 +619,8 @@
     if (battleSeen?.id !== battleId) {
       battleSeen = { id: battleId, outcomeAt: null };
       lastBattleId = battleId;
+      if (!counted.has(String(battleId))) rememberBattle(battleId, runningScene()?.getQuestType?.());
       setPhase(`battle ${battleId}${abilityInstalled() ? '' : ' (no ability script - fight it yourself)'}`, true);
-      setFastAbility(FAST_QUEST_TYPES.includes(runningScene()?.getQuestType?.()));
     }
     const outcome = recordOutcome(battleId);
     if (!outcome) {
@@ -695,7 +696,7 @@
     if (confirmed) return confirmed;
 
     if (onSetupScreen()) {
-      if (!setupParams) setupParams = setupParamsFromScene();
+      setupParams = setupParamsFromScene() || setupParams;
       setPhase('setup: supporter / party', true);
       return setupStep();
     }
@@ -752,11 +753,177 @@
     }
   }
 
+  // ------------------------------------------------------- error recovery --
+
+  // Kept across a reload: the open battle, the setup params, recent reloads.
+  const BATTLE_KEY = 'khQuestLoop.battle';
+  const SETUP_KEY = 'khQuestLoop.setup';
+  const RELOADS_KEY = 'khQuestLoop.reloads';
+  const readJson = (k) => { try { return JSON.parse(store.get(k) || 'null'); } catch (_) { return null; } };
+  const writeJson = (k, v) => store.set(k, JSON.stringify(v));
+
+  // What the log's "run N: quest Q -> battle B" line says, kept for a reload.
+  function rememberBattle(battleId, questType) {
+    if (battleId == null || !state.running) return;
+    const prev = readJson(BATTLE_KEY) || {};
+    const same = String(prev.battleId) === String(battleId);
+    const body = lastStart.body;
+    const fromStart = String(body?.next_info?.id) === String(battleId);
+    writeJson(BATTLE_KEY, {
+      battleId,
+      aQuestId: fromStart ? body.a_quest_id : (same ? prev.aQuestId : null),
+      questId: fromStart ? lastStart.questId : (same ? prev.questId : null),
+      questType: questType ?? (fromStart ? lastStart.questType : null) ?? (same ? prev.questType : null),
+      optionId: fromStart ? body.option_id ?? null : (same ? prev.optionId : null),
+      at: Date.now()
+    });
+    if (setupParams) writeJson(SETUP_KEY, setupParams);
+  }
+
+  // Same texts as the Leecher. 401/440: "Session error / Connection failed",
+  // componentCache aborted_connection set, later requests unanswered. 408: "A
+  // server error occured", OK retries.
+  const ERROR_TEXT = /session error|connection failed|server error occur/i;
+  const errorPopup = () =>
+    visiblePopupNodes().find((p) => ERROR_TEXT.test(nodeTexts(p).join(' ')));
+  const connectionAborted = () => {
+    try { return !!kh.createInstance('componentCache').get('aborted_connection'); } catch (_) { return false; }
+  };
+  // Bypass DL (new_idea) opens app.html as its own tab, so this is the tab.
+  const topLevel = () => { try { return window.top === window; } catch (_) { return false; } };
+
+  let reloading = false;
+  function reloadGame(why) {
+    const now = Date.now();
+    const recent = (readJson(RELOADS_KEY) || []).filter((t) => now - t < CONFIG.reloadWindowMs);
+    if (recent.length >= CONFIG.maxReloads) {
+      halt(`still failing after ${recent.length} reloads (${why})${topLevel()
+        ? ' - session likely dead: reopen the game from Nutaku with Bypass DL' : ''}`);
+      return;
+    }
+    writeJson(RELOADS_KEY, recent.concat(now));
+    reloading = true;
+    log(`reloading the ${topLevel() ? 'tab' : 'game'}: ${why}`, 'err');
+    // Without the #! route: booted on a route, the screen gets none of the params
+    // it was opened with and errors (recorded on the quest screens). Bypass DL
+    // hands the stored session over again on the fresh load.
+    const bare = location.pathname + location.search;
+    if (topLevel()) { location.replace(bare); return; }
+    // In the Nutaku frame the wrapper's own reload brings a fresh session; a
+    // cross-origin frame can't reload the tab.
+    try { kh.postMessage('reload'); } catch (_) { location.replace(bare); }
+    setTimeout(() => location.replace(bare), 15000);
+  }
+
+  // Last successful API response (any script's or the client's), on window so
+  // both loop copies share one hook. XHR and fetch both covered: which one the
+  // client's HttpConnection uses isn't recorded.
+  const API_URL = /\/v1\//;
+  function watchNetwork() {
+    if (window.__khNetWatch) return;
+    window.__khNetWatch = true;
+    window.__khNetOkAt = 0;
+    const ok = (url, status) => {
+      if (status >= 200 && status < 400 && API_URL.test(String(url || ''))) window.__khNetOkAt = Date.now();
+    };
+    const send = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function (...args) {
+      try { this.addEventListener('loadend', () => ok(this.responseURL, this.status)); } catch (_) { /* never break a request */ }
+      return send.apply(this, args);
+    };
+    if (typeof window.fetch === 'function') {
+      const fetch = window.fetch;
+      window.fetch = function (...args) {
+        const out = fetch.apply(this, args);
+        out.then((res) => ok(res.url, res.status), () => {});
+        return out;
+      };
+    }
+  }
+
+  // The popup is modal for real taps only: the scripts press, navigate and fight
+  // through the client's API, so play went on under it (recorded, loop and
+  // hoster alike). A popup with API responses after it is a single failed
+  // request, often a script's own poll: OK (a 408's OK retries it). Only an
+  // error with no response for errorReloadMs reloads. Not loop actions: the loop
+  // counts every battle tick as one, and may be pressing the popup itself.
+  // Session error is left up: its OK posts "reload", which in the Nutaku frame
+  // reloads the game mid-battle.
+  let errorSince = 0;
+  let stalePressedAt = 0;
+  function watchErrors() {
+    if (!state.running || reloading) { errorSince = 0; return; }
+    const popup = errorPopup();
+    const aborted = connectionAborted();
+    if (!popup && !aborted) {
+      if (errorSince) log('  error cleared, carrying on');
+      errorSince = 0;
+      return;
+    }
+    const text = popup ? nodeTexts(popup).join(' ') : '';
+    const what = popup ? `"${text.slice(0, 90)}"` : 'connection aborted';
+    const now = Date.now();
+    if (!errorSince) {
+      errorSince = now;
+      log(`error: ${what} - reloading in ${Math.round(CONFIG.errorReloadMs / 1000)}s if nothing moves under it`, 'err');
+      return;
+    }
+    const aliveAt = aborted ? 0 : window.__khNetOkAt || 0;
+    if (now - Math.max(errorSince, aliveAt) >= CONFIG.errorReloadMs) { reloadGame(what); return; }
+    if (aliveAt <= errorSince || /session error/i.test(text) || now - stalePressedAt < 5000) return;
+    stalePressedAt = now;
+    const okBtn = ['blue_btn', 'btn_ok', 'btn_blue'].map((n) => findVisibleWidget(n, popup)).find(Boolean);
+    if (okBtn && pressWidget(okBtn)) log(`  game still running under ${what} - pressed its OK`);
+  }
+
+  // After a reload: back into the battle the loop was in, as the client does with
+  // next_info after /start. If it doesn't come up, the setup screen's start is
+  // refused with has_quest_in_progress and the client walks in itself.
+  async function reenterBattle() {
+    const saved = readJson(BATTLE_KEY);
+    if (!saved?.battleId) return;
+    if (Date.now() - saved.at > 2 * 3600000) { store.del(BATTLE_KEY); return; }
+    const info = kh.createInstance('aQuestInfo');
+    await info.get(true);
+    const open = info.getInProgressQuest();
+    if (!open) {
+      log(`  battle ${saved.battleId}: quest closed during the reload`);
+      store.del(BATTLE_KEY);
+      return;
+    }
+    if (saved.aQuestId != null && String(open.a_quest_id) !== String(saved.aQuestId)) {
+      log(`  open quest ${open.a_quest_id} isn't battle ${saved.battleId}'s, not re-entering`, 'err');
+      store.del(BATTLE_KEY);
+      return;
+    }
+    const params = {
+      a_battle_id: saved.battleId,
+      option_id: saved.optionId ?? null,
+      a_quest_id: saved.aQuestId ?? open.a_quest_id,
+      quest_id: saved.questId ?? open.quest_id,
+      quest_type: saved.questType ?? open.type
+    };
+    log(`  re-entering battle ${saved.battleId}`);
+    setPhase(`re-entering battle ${saved.battleId}`, true);
+    kh.createInstance('router').navigate(
+      'battle', params, Object.assign({ ignoreImplicitRoute: false }, params));
+    const deadline = Date.now() + CONFIG.reenterWaitMs;
+    while (Date.now() < deadline && !state.abort) {
+      if (String(currentBattleId()) === String(saved.battleId)) return;
+      await sleep(500);
+    }
+    if (state.abort || !setupParams) return;
+    log(`  battle ${saved.battleId} didn't come up - via the setup screen`, 'err');
+    navigateToSetup(setupParams);
+  }
+
   function halt(reason) {
     if (state.abort) return;
     state.stopReason = reason;
     state.abort = true;
     store.del(RUN_KEY);
+    store.del(BATTLE_KEY);
+    store.del(SETUP_KEY);
     log(`stopping: ${reason}`, 'err');
   }
 
@@ -780,13 +947,18 @@
     els.go.classList.add('stop');
     els.dot.classList.add('on');
     renderStats();
-    if (!setupParams) setupParams = onSetupScreen() ? setupParamsFromScene() : null;
+    setupParams = onSetupScreen() ? setupParamsFromScene() : null;
+    if (resume && !setupParams) setupParams = readJson(SETUP_KEY);
     const target = CONFIG.maxRuns > 0 ? `${CONFIG.maxRuns} run(s)` : 'until Stop';
     log(`loop started (${target})${abilityInstalled() ? '' : ' - no ability script, battles are yours to fight'}`);
     try {
+      if (resume) {
+        try { await reenterBattle(); } catch (err) {
+          log(`  re-entering the battle failed: ${String(err).slice(0, 120)}`, 'err');
+        }
+      }
       await loop();
     } finally {
-      setFastAbility(false);
       state.running = false;
       els.go.textContent = 'Start loop';
       els.go.classList.remove('stop');
@@ -1019,6 +1191,8 @@
     setPhase('idle');
     try { watchQuestStarts(); } catch (_) { /* re-armed every tick */ }
     try { watchRouter(); } catch (_) { /* re-armed every tick */ }
+    watchNetwork();
+    setInterval(watchErrors, 1000);
     window.khQuestLoop = {
       start, stop, CONFIG, state, inspect, tick,
       get setupParams() { return setupParams; },
