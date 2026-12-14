@@ -1,5 +1,180 @@
 # Kamihime Ability Bypass - Patch Notes
 
+## Ability Script 2.0.2
+
+- **Smart log scroll.** Both the Ability tab log and the Quest loop tab log
+  now stay pinned to the bottom when you are at the bottom, and keep your
+  scroll position when you scroll up to read older lines.
+
+## Ability Script 2.0.1
+
+- **Faster turnaround after a win.** The script used to wait a flat 1.5 s
+  before leaving a won battle, even though the game had already moved to
+  the result screen by itself. It now leaves as soon as the battle screen is
+  gone. That is about 1.4 s off every quest loop run.
+- **Quest loop presses Retry sooner.** The 1 s settle wait before Retry now
+  starts when Retry first shows, even while the loop is still waiting for
+  the battle's outcome. The loop also checks every 0.1 s while that wait runs
+  out. That is about 2 s off every run. The 4 s guard against pressing Retry
+  twice is unchanged.
+- **No summon button (quest loop).** It sits next to Fast. While it's on
+  and the loop runs, Auto calls no eidolon at all, the same as the game's
+  own auto. Bare `U` script lines are skipped too, but an explicit `U<n>`
+  still calls its slot. The button remembers its setting, and the old
+  behaviour comes back when the loop stops.
+
+## Ability Script 2.0.0
+
+- **Save scripts from the editor.** New buttons next to the recording list:
+  **Lưu** writes the editor over the selected recording, **Lưu mới** asks for
+  a name (an existing name is overwritten after a confirm). A yellow `*` next
+  to the list means the editor differs from the selected recording.
+- **Line numbers.** The editor has a numbered gutter, no line wrapping. The
+  next line to run is green, a line the script paused on with an error is
+  red.
+- **Status dot** in the panel header, visible while collapsed: grey idle,
+  green running, yellow waiting for Resume / Từ đầu, red paused on an error.
+- **Settings popup (⚙).** Replaces the Map and target buttons in the header.
+  Opens in its own window like the old Map popup (drag the header to move,
+  corner grip to resize, both kept; it takes over the Map's saved place),
+  closed with **← Quay lại**. Holds the target choice (Game / Nhỏ / Boss),
+  the script map (Party / Boss tabs) and the backup buttons.
+- **"Quên" removed.** Boss entries are deleted from the map only.
+- Script controls split in two rows (run: line, Resume, Từ đầu, Stop;
+  options: Auto start, Lỗi → Auto, Import, Export). The boss line at the top
+  shows boss, party, script and where it came from as separate badges.
+
+## Ability Script 1.24.3
+
+- **Auto start off survives a reload.** With Auto start off, a reload of the
+  battle (new scene) waits for Resume / Từ đầu again instead of starting the
+  script. A stall re-arm on the same scene still carries on.
+- **No more remembered boss scripts.** The boss tab of the Map is the only
+  boss lookup: every entry in it counts, including old ones learned before
+  1.19.2 (they show like the rest now). Order: boss (right party) > per-raid >
+  party.
+- **Map changes apply on their own.** Change a boss's script in the Map and
+  the next battle against it loads that script, no Load / confirm. Unsaved
+  editor text is no longer a reason to fall back to Auto: it is kept as the
+  recording "(nháp chưa lưu)" and the picked script loads over it.
+
+## Ability Script 1.24.2 / Quest Loop 1.2.1
+
+- **Quest loop: reloads when Retry never comes.** On the result screen with
+  no Retry, each 5 s wait counts once. More than 10 in a row (no Retry, no
+  setup screen, no battle in between) reloads the game, and the loop resumes
+  as after an error reload. Seen on an event raid: a server error on the
+  battle result dropped the game on the main chapter screen while the loop
+  still read it as the result screen and waited there for good.
+- **Quest loop: finds its way back without a recorded quest.** On event
+  raids the loop never kept the quest's setup screen, so a detour like the
+  one above had nowhere to go back to. It now rebuilds it from the event's
+  quest list after each start, and uses it for the no-Retry fallback, the
+  30 s stall and after a reload. A setup screen without its params is logged
+  once. The standalone uses the saved one only (no event list).
+- `khAbility.loop.setupParams` showed `null` forever (copied at startup);
+  it now reads the live value, like `khQuestLoop.setupParams`.
+
+## Ability Script 1.24.1
+
+- **Quest loop: "back to" difficulty.** New dropdown next to "at":
+  Ragnarok (default), Ragnarok+, or start diff. Once the item reaches the
+  "at" number, the loop goes up to that difficulty, even if you started the
+  loop on a lower one (in 1.24.0, a loop started on Expert never went up).
+
+## Ability Script 1.24.0
+
+- **Quest loop: event raid difficulty fallback.** On an event raid (ra_002,
+  e.g. Ragnarok+ / Ragnarok / Expert), before each Retry and Go to Quest the
+  loop checks the quest's required item (Mirror Barrier Talisman etc.). When
+  you can't pay the next run, it goes to the next lower difficulty of the same
+  event that you can pay, and keeps looping there. Checkbox in the Quest loop
+  tab, on by default.
+- **Back up at**: the number next to it. On a lower difficulty, once the item
+  reaches that amount the loop goes back to the difficulty it started on. 0 =
+  stay down. It never goes above the starting difficulty. Both settings are
+  saved and can be changed mid-run.
+
+## Ability Script 1.23.0
+
+- **Target button** (`T:Game` / `T:Nhỏ` / `T:Boss`) in the panel header, next
+  to Map. Click to switch; saved across reloads. It applies to attacks and
+  abilities, in both Auto and Script mode:
+  - `T:Game`: same as before. Hits whatever you or the game has marked (or
+    lets the server pick when nothing is marked).
+  - `T:Nhỏ`: the enemy with the lowest max HP first (the adds on a
+    3-enemy raid), then the next smallest.
+  - `T:Boss`: the enemy with the highest max HP first.
+  The choice uses max HP, so a boss at low HP doesn't steal the target
+  from the adds. The on-screen target marker moves to match, and the log
+  shows the target (`attack -> E2`). With only one enemy left it does
+  nothing. An add killed partway through a turn stays targeted until the
+  next turn.
+
+## Ability Script 1.22.0
+
+- **Bare `end`** in a script: the script is done and lets go of the
+  battle so you finish it by hand. Unlike running out of lines it isn't
+  an error, so Lỗi → Auto doesn't take over. Status reads `stopped`
+  (the hoster waits for you, no timeout); a reload leaves the battle
+  alone, Resume picks the script back up, and the next battle starts
+  from L1. `end auto` and `end attack` are unchanged.
+
+## Ability Script 1.21.1
+
+- A new REC recording now starts with `fallback auto`, like an exported
+  file: a death, swap or wrong party on replay hands the battle to Auto
+  instead of pausing.
+
+## Ability Script 1.21.0
+
+- **Lỗi → Auto button** (Script mode controls, next to Auto start). When
+  it's on, Script mode never pauses on a problem: a bad line, a refused
+  or failed request, a death or swap, the wrong party, running out of
+  lines, or any other error hands the battle to Auto, which plays it to
+  the end (and keeps it on Auto if you re-enter it). A `fallback continue`
+  line still carries on past a death or swap; `fallback none` now goes to
+  Auto instead of pausing. The Auto start wait is not affected. Saved
+  as `khAbility.errorAuto`; off by default.
+
+## Ability Script 1.20.1
+
+- **Shorter black screen before the result screen (test, off by default).**
+  With `CONFIG.prefetchResult = true`, the script asks the server for the
+  battle result as soon as the last stage is won, while the win animation
+  is still playing. When the result screen loads, it uses that answer
+  instead of asking again and waiting about a second. It only does this
+  after a win with every enemy down, once per battle; if the early request
+  fails, the game asks for the result itself as usual.
+
+## Ability Script 1.20.0
+
+- **Auto start button** (Script mode controls). When it's off, Script mode
+  doesn't start fighting on its own the first time it enters a battle.
+  The Map's pick is still loaded into the editor, but nothing runs until
+  you press Resume or Từ đầu, so you can Load a different script first.
+  Restarts, reloads and Resume in the same battle don't wait again.
+  While the hoster or Leecher is running it never waits. The setting is
+  saved (`khAbility.autoStart`); it's on by default, as before.
+- **The Map popup can be moved and resized.** Drag the header to move
+  it and the bottom-right corner to resize it (works on touch too). Its
+  position and size are kept across reloads.
+
+## Ability Script 1.19.2
+
+- **No more auto-saved boss scripts.** Fighting a boss in Script mode no
+  longer adds or changes its Map entry; boss entries come only from the
+  Map popup. Entries learned by older versions stay where they were in
+  the pick order (greyed out, below the per-raid pick) until you edit
+  them, which pins them, or delete them.
+
+## Ability Script 1.19.1
+
+- **Map party fields are now text boxes, not dropdowns.** Type `A9`,
+  `b12` or `C03`; the box turns red and nothing is saved until the value
+  is A1-G12. Leaving a boss's party box empty clears its party. A boss
+  row's party saves on Enter or when the box loses focus.
+
 ## Ability Script 1.19.0 / Raid Hoster 1.21.0 / Leecher 2.8.0
 
 - **Script map.** A new `Map` button on the panel opens a popup with two
