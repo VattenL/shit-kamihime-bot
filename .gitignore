@@ -70,6 +70,6 @@ test_img/
 # Local notes, backups, and bridge/test userscripts
 answer.txt
 loop_delays.md
-userscripts/kamihime-backup-*.json
+script_backup/
 userscripts/kamihime_bridge.user.js
 userscripts/new_idea.ios.user.js
