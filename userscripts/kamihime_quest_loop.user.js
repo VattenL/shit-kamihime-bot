@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kamihime Quest Loop
 // @namespace    local.kamihime.tools
-// @version      1.2.0
+// @version      1.2.2
 // @description  Re-runs the same quest until Stop is pressed, walking the real screens (result -> Retry -> supporter -> Go to Quest -> battle). Userscript port of elem.py.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
 // @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
@@ -22,6 +22,8 @@
     // One screen action per tick, like elem.py's main loop: look at what is up,
     // press the one thing that moves it along, wait, look again.
     tickMs: 700,
+    // Tick while a timed wait (outcome, retryDelayMs) runs out; no presses.
+    pollMs: 100,
     // Pause after any press. A widget pressed while its popup is still animating
     // in swallows the touch (same reason as the hoster's stepDelayMs).
     stepDelayMs: 900,
@@ -65,6 +67,10 @@
     // On the result route with no Retry drawn this long: navigate where Retry
     // goes.
     resultFallbackMs: 5000,
+    // More resultFallbackMs rounds than this on the result route, no Retry and
+    // no run started: reload the game. Recorded: a 500 on /result left the
+    // client on the main chapter screen under a stale q_003 fragment.
+    maxRetryWaits: 10,
     // Nothing pressable for this long, off battle: go back to the quest's setup
     // screen with the params recorded from the last real navigation there.
     stallMs: 30000,
@@ -499,32 +505,69 @@
   // involved.
   // Keyed on the node: a new result screen builds a new one.
   let retryWatch = null;   // { node, seenAt, pressedAt }
+  // Next sleep is pollMs, not tickMs: set by waits that end on their own
+  // clock (outcome, retryDelayMs), so the step lands when they do.
+  let quickPoll = false;
+
+  // Also called while the outcome is awaited: retryDelayMs counts from
+  // Retry's first sight, not from the outcome (2.9 s per run, 2026-12-05).
+  const noteRetry = () => {
+    const w = findVisibleWidget('btn_retry');
+    if (!w || !enabled(w)) return null;
+    if (retryWatch?.node !== w) retryWatch = { node: w, seenAt: Date.now(), pressedAt: 0 };
+    return w;
+  };
 
   // 'wait' while the screen settles or a press is still navigating.
   const pressRetry = () => {
-    const w = findVisibleWidget('btn_retry');
-    if (!w || !enabled(w)) return null;
+    const w = noteRetry();
+    if (!w) return null;
     const now = Date.now();
-    if (retryWatch?.node !== w) retryWatch = { node: w, seenAt: now, pressedAt: 0 };
-    if (now - Math.max(retryWatch.seenAt, lastActionAt) < CONFIG.retryDelayMs) return 'wait';
+    if (now - Math.max(retryWatch.seenAt, lastActionAt) < CONFIG.retryDelayMs) {
+      quickPoll = true;
+      return 'wait';
+    }
     if (now - retryWatch.pressedAt < CONFIG.retryRepressMs) return 'wait';
     if (!pressWidget(w)) return null;
     retryWatch.pressedAt = now;
     return 'btn_retry';
   };
 
+  // The way back: recorded, else the scene's or the saved one if it is this
+  // run's quest.
+  const recoverSetupParams = () => {
+    if (setupParams?.quest_id != null) return setupParams;
+    const questId = lastStart.questId ?? readJson(BATTLE_KEY)?.questId;
+    return [setupParamsFromScene(), readJson(SETUP_KEY)].find((p) => p?.quest_id != null
+      && (questId == null || String(p.quest_id) === String(questId))) || null;
+  };
+
   // Result route, Retry not drawn: its reveal crawls without focus.
+  // retryWaits: fallback rounds since the last Retry / setup screen / battle.
   let resultSince = 0;
+  let retryWaits = 0;
   const retryByRoute = () => {
     if (!onResultRoute()) { resultSince = 0; return null; }
     const now = Date.now();
     if (!resultSince) resultSince = now;
     if (now - Math.max(resultSince, lastActionAt) < CONFIG.resultFallbackMs) return 'wait';
-    const params = setupParams || setupParamsFromScene();
-    if (!params) return null;
-    navigateToSetup(params);
     resultSince = now;
-    return 'no Retry drawn: navigate to setup';
+    retryWaits += 1;
+    const params = recoverSetupParams();
+    if (retryWaits > CONFIG.maxRetryWaits) {
+      // Kept for the resume: a reload loses lastStart.
+      if (params) writeJson(SETUP_KEY, params);
+      reloadGame(`waited for Retry ${retryWaits} times`);
+      retryWaits = 0;
+      return 'wait';
+    }
+    if (!params) {
+      log(`  waiting for Retry (${retryWaits}/${CONFIG.maxRetryWaits}), no recorded quest to go back to`, 'err');
+      return 'wait';
+    }
+    setupParams = params;
+    navigateToSetup(params);
+    return `no Retry drawn (${retryWaits}/${CONFIG.maxRetryWaits}): navigate to setup`;
   };
 
   // q_002 / q_009 both expose the supporter list through this delegate method.
@@ -654,12 +697,13 @@
 
   // One look at the screen, at most one press. Returns what was done or null.
   async function tick() {
+    quickPoll = false;
     try { watchQuestStarts(); } catch (_) { /* not ready on this screen */ }
     try { watchRouter(); } catch (_) { /* not ready on this screen */ }
     noteStart();
 
     const battleId = currentBattleId();
-    if (battleId != null) return battleStep(battleId);
+    if (battleId != null) { retryWaits = 0; return battleStep(battleId); }
     if (battleSeen) {
       // Just left a battle: the reward screens are next, so open the window in
       // which scene-level advance buttons may be pressed.
@@ -686,6 +730,8 @@
     // battle's outcome has to be counted first.
     if (lastBattleId != null && abilityInstalled()
         && Date.now() - lastBattleEndAt < CONFIG.outcomeWaitMs) {
+      noteRetry();
+      quickPoll = true;
       setPhase(`waiting for battle ${lastBattleId}'s outcome`, true);
       return null;
     }
@@ -696,6 +742,7 @@
     if (confirmed) return confirmed;
 
     if (onSetupScreen()) {
+      retryWaits = 0;
       setupParams = setupParamsFromScene() || setupParams;
       setPhase('setup: supporter / party', true);
       return setupStep();
@@ -704,7 +751,7 @@
     const retry = pressRetry();
     // Popups only meanwhile: the result screen's own buttons are left alone.
     if (retry === 'wait') { setPhase('result: waiting to retry', true); return pressAdvance(false); }
-    if (retry) { setPhase('result: retry', true); return retry; }
+    if (retry) { retryWaits = 0; setPhase('result: retry', true); return retry; }
     const routed = retryByRoute();
     if (routed === 'wait') { setPhase('result: waiting for Retry', true); return pressAdvance(false); }
     if (routed) { setPhase('result: retry', true); return routed; }
@@ -715,9 +762,11 @@
   // Nothing pressable for stallMs, off battle. Take the quest's setup screen
   // directly if its params were recorded; otherwise say what is on screen once.
   function onStall() {
-    if (setupParams) {
+    const params = recoverSetupParams();
+    if (params) {
+      setupParams = params;
       log(`  nothing to press for ${Math.round(CONFIG.stallMs / 1000)}s - back to the quest's setup screen`);
-      try { navigateToSetup(setupParams); } catch (err) {
+      try { navigateToSetup(params); } catch (err) {
         log(`  setup navigation failed: ${String(err).slice(0, 120)}`, 'err');
       }
       return;
@@ -749,7 +798,7 @@
         onStall();
         lastActionAt = Date.now();
       }
-      await sleep(CONFIG.tickMs);
+      await sleep(quickPoll && !did ? CONFIG.pollMs : CONFIG.tickMs);
     }
   }
 
@@ -912,7 +961,9 @@
       if (String(currentBattleId()) === String(saved.battleId)) return;
       await sleep(500);
     }
-    if (state.abort || !setupParams) return;
+    if (state.abort) return;
+    setupParams = recoverSetupParams();
+    if (!setupParams) return;
     log(`  battle ${saved.battleId} didn't come up - via the setup screen`, 'err');
     navigateToSetup(setupParams);
   }
@@ -949,6 +1000,7 @@
     renderStats();
     setupParams = onSetupScreen() ? setupParamsFromScene() : null;
     if (resume && !setupParams) setupParams = readJson(SETUP_KEY);
+    retryWaits = 0;
     const target = CONFIG.maxRuns > 0 ? `${CONFIG.maxRuns} run(s)` : 'until Stop';
     log(`loop started (${target})${abilityInstalled() ? '' : ' - no ability script, battles are yours to fight'}`);
     try {

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Kamihime Story Runner
 // @namespace    local.kamihime.tools
-// @version      1.2.1
-// @description  Through the API: skips every unread character harem episode or every locked epic quest (unlocked element by element, story chapters up to the first battle); limit breaks characters to a per-rarity target and levels them to their current cap.
+// @version      1.4.2
+// @description  Through the API: skips every unread character harem episode or every locked or unfinished epic quest (unlocked element by element, story chapters, battle chapters before the epilogue fought by the ability script); limit breaks characters to a per-rarity target and levels them to their current cap.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
 // @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
 // @run-at       document-idle
@@ -18,11 +18,11 @@
 
   const CONFIG = {
     // Random wait before each API step; the client took 2-8 s per skip, 2-5 s per upgrade.
-    stepDelayMs: [1500, 3500],
-    readDelayMs: [300, 800],
+    stepDelayMs: [600, 1400],
+    readDelayMs: [150, 400],
     apiTimeoutMs: 20000,
     screenWaitMs: 15000,
-    settleMs: 1200,
+    settleMs: 600,
     harem: {
       // Same list the Episodes screen draws, with the player's saved filter.
       displayFilter: 'episode_chara'
@@ -30,10 +30,20 @@
     epic: {
       // Element types in the hoster's order. Tab N shows element N, tab 6 shows 8.
       elements: [0, 1, 2, 3, 4, 5, 8],
-      // Also finish story chapters of epics that are already unlocked.
-      alsoUnlocked: false,
+      // Also enter unlocked epics whose next open chapter is a story one (one chapter GET each).
+      alsoUnlocked: true,
       // Never unlock below this many gems.
-      gemReserve: 0
+      gemReserve: 0,
+      // Fight epic_battle chapters that block the story (selected party, first supporter);
+      // the ability script does the fighting. Battles after the epilogue are left alone.
+      fightBattles: true,
+      // Story-blocking battles cost 0-15 AP; Advent battles (no epilogue after them) 20/30/40,
+      // post-epilogue ones 25. Pricier battle chapters are left alone.
+      maxBattleAp: 15,
+      engageWaitMs: 30000,
+      battleTimeoutMs: 15 * 60000,
+      // Wait for the cleared flag after the fight, claiming unverified results meanwhile.
+      resultWaitMs: 90000
     },
     upgrade: {
       // Same list the Characters screen draws, with the player's saved filter and sort.
@@ -89,7 +99,10 @@
 
   // One story quest: start -> talk (scenario) -> [H scene] -> episode_result -> result.
   // Harem and epic differ only in the type field and the start body.
-  async function playQuest(type, questId, startBody) {
+  // next_kind battle: handed to onBattle(battleId, start), which owns the rest of the quest.
+  // next_kind finish (client: _gotoTop, sends nothing): start handed back an a_quest already
+  // over, e.g. a won battle whose result was never claimed; returns 'finish'.
+  async function playQuest(type, questId, startBody, onBattle) {
     const start = await httpPost(`/a_quests/${questId}/start`, { type, ...startBody });
     if (!start?.a_quest_id) {
       throw new Error(`start ${questId}: ${JSON.stringify(start?.cannot_progress_info || start)}`);
@@ -104,6 +117,11 @@
         await httpPost(`/a_battles/${next.id}/result`, { quest_type: type });
         return;
       }
+      if (kind === 'battle' && onBattle) {
+        await onBattle(next.id, start);
+        return;
+      }
+      if (kind === 'finish') return 'finish';
       if (kind === 'talk') {
         await httpGet(`/scenarios/${next.id}`);
         await httpGet(`/a_episode_play/${next.id}/skip`, {});
@@ -184,6 +202,7 @@
       const ids = [...new Set([c.character_id, c.aroused_character_id, c.fused_character_id])]
         .filter((id) => id > 0);
       for (const id of ids) {
+        let finished = null;
         for (;;) {
           if (stopRequested) throw stopped();
           let q;
@@ -201,7 +220,15 @@
             log(`[dry] ${who}: "${q.title}"`);
             break;
           }
-          await playQuest(HAREM, q.quest_id, { a_party_id: null, support_a_summon_id: null });
+          if (await playQuest(HAREM, q.quest_id, { a_party_id: null, support_a_summon_id: null }) === 'finish') {
+            if (q.quest_id === finished) {
+              log(`${who}: "${q.title}" stays finished but uncleared, skipped`, 'err');
+              break;
+            }
+            finished = q.quest_id;
+            await claimPendingResults();
+            continue;
+          }
           state.done++;
           log(`${who}: "${q.title}" done`);
         }
@@ -254,6 +281,127 @@
     await sleep(CONFIG.settleMs);
   }
 
+  // Epic 7005: Prologue, stories, battle, Epilogue, battle. The last one unlocks no story.
+  const EPILOGUE = /epilogue|エピローグ/i;
+  // Next chapter worth playing: the first open, uncleared one, if it's a story, or a battle
+  // still before the epilogue costing at most maxBattleAp (and fightBattles is on).
+  const nextEpicChapter = (chapters) => {
+    const open = chapters
+      .filter((q) => q.is_opened && !q.is_cleared)
+      .sort((a, b) => a.quest_id - b.quest_id)[0];
+    if (!open) return { open: null, play: false };
+    if (open.type === 'epic_story') return { open, play: true };
+    const pastEpilogue = chapters.some((q) => q.is_cleared && q.type === 'epic_story' && EPILOGUE.test(q.title || ''));
+    const cheap = Number(open.quest_ap ?? 0) <= CONFIG.epic.maxBattleAp;
+    return { open, play: open.type === 'epic_battle' && CONFIG.epic.fightBattles && !pastEpilogue && cheap, pastEpilogue };
+  };
+
+  // a_epic_subject has no clear flag: an unlocked epic has story left when its prologue was
+  // never started or nextEpicChapter has something to play.
+  async function epicStoryLeft(epic) {
+    if (epic.first_access) return 'prologue';
+    await readPause();
+    const { open, play } = nextEpicChapter(await epicChapters(epic.event_id));
+    if (!play) return null;
+    return open.type === 'epic_battle' ? `battle "${open.title}" (${open.quest_ap ?? '?'} AP)` : `"${open.title}"`;
+  }
+
+  // ---------------------------------------------------------- epic battle --
+
+  // Same contract as the hoster: window.__kamihimeAbilityPriority { status, lastBattleId, result }.
+  const abilityState = () => window.__kamihimeAbilityPriority || null;
+  // result only moves when the fight returns; these statuses mean it hasn't yet.
+  const ABILITY_BUSY = ['running', 'dry-run', 'resuming', 'waiting-for-battle', 'holding', 'paused', 'stopped'];
+
+  async function waitEpicBattle(battleId) {
+    const cfg = CONFIG.epic;
+    const id = String(battleId);
+    const engageBy = Date.now() + cfg.engageWaitMs;
+    const deadline = Date.now() + cfg.battleTimeoutMs;
+    while (Date.now() < deadline) {
+      if (stopRequested) throw stopped();
+      const st = abilityState();
+      if (st && String(st.lastBattleId) === id) {
+        if (st.status === 'error' || st.status === 'stalled') return st.status;
+        const res = st.result;
+        if (st.status && !ABILITY_BUSY.includes(st.status) && res) {
+          if (res.won) return 'win';
+          if (res.defeated) return 'defeat';
+          if (res.aborted) return 'aborted';
+          if (st.status === 'complete') return 'complete';
+        }
+      } else if (Date.now() > engageBy && st?.mode !== 'off') {
+        return `not engaged (ability script on ${st?.lastBattleId ?? 'nothing'}, ${st?.status ?? 'no status'})`;
+      }
+      await sleep(1000);
+    }
+    return 'timeout';
+  }
+
+  // An unfocused window can leave the client's next_state/result unsent: the result then sits
+  // in the unverified list and the quest stays open.
+  async function claimPendingResults() {
+    const list = await httpGet('/a_battles', { kind: 'unverified' }).catch(() => null);
+    if (!Array.isArray(list?.data) || !list.data.length) return;
+    const inst = api();
+    if (typeof inst.confirmAllBattleResults === 'function') {
+      await timed(inst.confirmAllBattleResults(), 'claim results');
+    } else await httpPost('/a_battles/results');
+    log(`  claimed ${list.data.length} pending result(s)`);
+  }
+
+  async function waitChapterCleared(epic, chapter) {
+    const until = Date.now() + CONFIG.epic.resultWaitMs;
+    while (Date.now() < until) {
+      if (stopRequested) throw stopped();
+      await sleep(3000);
+      const q = (await epicChapters(epic.event_id)).find((c) => c.quest_id === chapter.quest_id);
+      if (q?.is_cleared) return true;
+      await claimPendingResults();
+    }
+    return false;
+  }
+
+  async function fightEpicBattle(epic, chapter) {
+    if (!window.__kamihimeAbilityPriorityInstalled) throw new Error('ability script not running: nothing to fight with');
+    const episode = (chapter.episodes || [])[0] || {};
+    const parties = await httpGet('/a_parties/list');
+    const ids = parties?.a_party_ids || [];
+    const partyId = ids[Number(parties?.selected_order_number)] || episode.previous_a_party_id || ids.find((p) => p);
+    const element = episode.previous_support_summon_element_type ?? episode.recommended_element_type ?? 0;
+    await readPause();
+    const sup = (await httpGet('/a_summons/supporters', { element_type: element }))?.data || [];
+    const summonId = sup[0]?.summon_info?.a_summon_id;
+    if (!partyId || !summonId) throw new Error(`${chapter.title}: no party (${partyId}) or supporter (${summonId})`);
+    await pause();
+    await timed(kh.createInstance('apiAParties').changeDeck(partyId), 'party');
+    await pause();
+    return playQuest('epic', chapter.quest_id, {
+      a_party_id: partyId,
+      support_a_summon_id: summonId,
+      support_summon_tab_element_type: element,
+      episode_num: episode.num ?? 1
+    }, async (battleId, start) => {
+      // What the client does with next_info after /start (hoster's navigateToBattle).
+      const params = {
+        a_battle_id: battleId,
+        option_id: start?.option_id ?? null,
+        a_quest_id: start?.a_quest_id,
+        quest_id: chapter.quest_id,
+        quest_type: 'epic',
+        is_own_raid: false
+      };
+      router().navigate('battle', params, Object.assign({ ignoreImplicitRoute: false }, params));
+      log(`  battle ${battleId}: ${chapter.title} (${sup[0].summon_info.name ?? 'supporter'})`);
+      const outcome = await waitEpicBattle(battleId);
+      if (outcome !== 'win' && outcome !== 'complete') {
+        throw new Error(`battle ${battleId} ${outcome}: the quest stays open, finish or retire it by hand`);
+      }
+      if (await waitChapterCleared(epic, chapter)) return;
+      throw new Error(`battle ${battleId} ${outcome} but "${chapter.title}" never showed cleared`);
+    });
+  }
+
   // Story chapters in order until the epic ends or a battle chapter blocks the chain.
   async function runEpicChapters(epic, justUnlocked) {
     // As _touchBanner: a first access starts the prologue straight away (null ids).
@@ -265,15 +413,24 @@
     }
     for (;;) {
       if (stopRequested) throw stopped();
-      const open = (await epicChapters(epic.event_id))
-        .filter((q) => q.is_opened && !q.is_cleared)
-        .sort((a, b) => a.quest_id - b.quest_id)[0];
+      const { open, play, pastEpilogue } = nextEpicChapter(await epicChapters(epic.event_id));
       if (!open) return 'complete';
-      if (open.type !== 'epic_story') return `stopped at ${open.type} "${open.title}"`;
+      if (!play) {
+        if (pastEpilogue) return 'story complete';
+        return `stopped at ${open.type} "${open.title}"${open.quest_ap ? ` (${open.quest_ap} AP)` : ''}`;
+      }
       state.progress = `${epic.event_name}: ${open.title}`;
       render();
       await pause();
-      await playQuest('epic', open.quest_id, { a_party_id: 0, support_a_summon_id: 0 });
+      const how = open.type === 'epic_battle'
+        ? await fightEpicBattle(epic, open)
+        : await playQuest('epic', open.quest_id, { a_party_id: 0, support_a_summon_id: 0 });
+      if (how === 'finish') {
+        log(`  "${open.title}": already over, claiming its result`);
+        if (!await waitChapterCleared(epic, open)) {
+          throw new Error(`"${open.title}": quest finished but never showed cleared, claim its result in the game`);
+        }
+      }
       state.done++;
       log(`  "${open.title}" done`);
     }
@@ -296,9 +453,11 @@
         if (stopRequested) throw stopped();
         state.progress = `${name} ${epic.event_name}`;
         render();
+        const left = epic.is_unlocked ? await epicStoryLeft(epic) : null;
+        if (epic.is_unlocked && !left) continue;
         const cost = Number(epic.required_item?.amount) || 0;
         if (dryRun) {
-          log(`  [dry] ${epic.is_unlocked ? 'finish' : `unlock (${cost} gems) +`} ${epic.event_name}`);
+          log(`  [dry] ${epic.is_unlocked ? `finish from ${left}` : `unlock (${cost} gems) +`} ${epic.event_name}`);
           continue;
         }
         let justUnlocked = false;

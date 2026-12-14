@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kamihime Ability Script (iOS)
 // @namespace    local.kamihime.tools
-// @version      1.19.0
+// @version      2.0.1
 // @description  Auto (color priority), Script (line by line from a panel), or Off. REC turns a hand-played battle into a script. Quest loop tab re-runs one quest in Auto.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-sp/game/app.html*
 // @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-sp/game/app.html*
@@ -10,7 +10,7 @@
 // @inject-into  page
 // ==/UserScript==
 
-// Built from kamihime_ability_script.user.js 1.19.0 by
+// Built from kamihime_ability_script.user.js 2.0.1 by
 // tools/build_ability_ios.py for Safari + Userscripts on the SP client.
 // Edit the source and rebuild; changes made here are overwritten.
 
@@ -25,6 +25,10 @@
     abilityDelayMs: 1000,
     afterAttackDelayMs: 2000,
     forceBurst: true,
+    // false: Auto calls no eidolon, as the game's own auto. Bare `U` script
+    // lines are skipped too; U<n> is left alone. The loop's No summon button
+    // sets it per run.
+    autoSummon: true,
     // Post-battle: leave like the client does (next/OK -> next_state, result).
     // Never reloadBattle() on a finished non-raid battle: its re-POSTed /start
     // fails and pops the client's error dialog.
@@ -41,6 +45,10 @@
     reloadOnStuckExit: true,
     supportRequestOnDefeat: true,
     reloadDelayMs: 1500,
+    // POST /result on the final win, during the win animation; the result
+    // scene's own request gets that one back. Off: the client's request alone.
+    prefetchResult: false,
+    prefetchResultTtlMs: 60000,
     // A wiped raid party doesn't end the raid; others can still kill the boss
     // (a win for us). Hold, reloading every holdReloadMs, until the raid is
     // over. holdMaxMs covers the 60 min raid timer.
@@ -324,15 +332,28 @@
   // pointer: next script line; reset to 0 by a win or loss, kept by Stop.
   // paused: {index, message} while waiting; waiter resolves 'resume' | 'stop'.
   // handedOff: battle given to Auto by a fallback, kept in Auto on re-entry.
+  // handBack: battle released by a bare `end`, left alone on re-entry.
   // gen: bumped by Từ đầu to retire the run in flight.
   const control = {
     mode: MODES.includes(store.get('khAbility.mode')) ? store.get('khAbility.mode') : 'auto',
     text: store.get('khAbility.script', ''),
     pointer: 0, active: false, paused: null, waiter: null, stopRequested: false,
-    battleId: null, handedOff: null, gen: 0, restart: false
+    battleId: null, handedOff: null, handBack: null, gen: 0, restart: false,
+    // Auto start off: Script mode waits on every entry into a battle scene,
+    // reloads included (heldFor = battle:scene instance), until Resume / Từ
+    // đầu. Unattended runs never wait.
+    autoStart: store.get('khAbility.autoStart') !== '0', heldFor: null,
+    // Lỗi → Auto: every pause but the Auto start wait hands the battle to Auto.
+    errorAuto: store.get('khAbility.errorAuto') === '1'
   };
   // The hoster reads this: in Off it waits for a hand-played battle.
   self.mode = control.mode;
+
+  // Enemy target for attacks and abilities: game = the client's own pick
+  // (marker, or -1 = server picks), small = lowest hpmax first, big = highest.
+  const TARGET_MODES = ['game', 'small', 'big'];
+  CONFIG.targetMode = TARGET_MODES.includes(store.get('khAbility.targetMode'))
+    ? store.get('khAbility.targetMode') : 'game';
 
   // Script format, one action per line, 1-based:
   //   P2 S1         ability: character 2, slot 1
@@ -346,6 +367,7 @@
   //   item hp > P3  Potion on one character
   //   end auto      Auto plays the rest
   //   end attack    attack every turn until the end
+  //   end           script done, the rest is played by hand
   //   fallback none|continue|auto
   //                 on a death or swap: pause (default), carry on, or Auto
   //   party P2 5375 P3 5362 ...
@@ -384,8 +406,8 @@
     }
     m = /^attack(?:\s+(burst|noburst))?$/i.exec(text);
     if (m) return { kind: 'attack', burst: m[1] ? m[1].toLowerCase() === 'burst' : null };
-    m = /^end\s+(auto|attack)$/i.exec(text);
-    if (m) return { kind: 'end', then: m[1].toLowerCase() };
+    m = /^end(?:\s+(auto|attack))?$/i.exec(text);
+    if (m) return { kind: 'end', then: m[1] ? m[1].toLowerCase() : 'hand' };
     m = /^fallback\s+(none|continue|auto)$/i.exec(text);
     if (m) return { kind: 'fallback', value: m[1].toLowerCase() };
     if (/^party(?:\s|$)/i.test(text)) {
@@ -480,13 +502,16 @@
   const loadRecordings = () => {
     try { return JSON.parse(store.get(RECORDINGS_KEY, '{}')) || {}; } catch (_) { return {}; }
   };
+  // applyPlan keeps unsaved editor text here before loading over it.
+  const DRAFT_ID = 'draft';
+  const DRAFT_NAME = '(nháp chưa lưu)';
   const saveRecordings = (all) => {
     try { localStorage.setItem(RECORDINGS_KEY, JSON.stringify(all)); return true; } catch (_) { return false; }
   };
 
-  // Script per boss: { 'Name Lv120': { recId: id | 'auto', party?: 'A9', pinned?, at } }.
-  // Unpinned entries are learned (the saved script Script mode last ran on
-  // it); pinned ones come from the Map popup and learning leaves them alone.
+  // Script per boss: { 'Name Lv120': { recId: id | 'auto', party?: 'A9', at } }.
+  // Entries only come from the Map popup (pinned: left on pre-1.19.2 entries,
+  // ignored).
   // party is read by the hoster / Leecher to pick the party before a start
   // (via khAbility.questBosses, quest_id -> boss key, which they fill).
   const BOSS_SCRIPTS_KEY = 'khAbility.bossScripts';
@@ -590,6 +615,7 @@
     let ui = null;
     const lines = [];
     const status = { text: '', error: false };
+    const LINE_PX = 15;
 
     const build = () => {
       root = el('div', 'position:fixed;top:8px;right:8px;z-index:2147483647;width:400px;'
@@ -627,11 +653,12 @@
         if (event.target.closest('button')) return;
         resetPlace();
       });
-      head.append(el('span', 'flex:1;', 'Kamihime'));
-      const mapButton = el('button', BUTTON, 'Map');
-      mapButton.title = 'Script theo party / boss';
-      mapButton.onclick = () => toggleMap();
-      head.append(mapButton);
+      const stateDot = el('span', 'width:8px;height:8px;border-radius:50%;background:#555;flex:none;');
+      head.append(stateDot, el('span', 'flex:1;', 'Kamihime'));
+      const settingsButton = el('button', BUTTON, '⚙');
+      settingsButton.title = 'Cài đặt: mục tiêu, script map, sao lưu';
+      settingsButton.onclick = () => toggleSettings();
+      head.append(settingsButton);
       const recButton = el('button', BUTTON, 'REC');
       recButton.onclick = () => toggleRecording();
       head.append(recButton);
@@ -654,15 +681,27 @@
 
       const scriptBox = el('div', 'display:flex;flex-direction:column;gap:4px;padding:4px 6px;'
         + 'border-bottom:1px solid #444;');
-      const editor = el('textarea', `${FIELD}width:100%;box-sizing:border-box;height:150px;`
-        + 'resize:vertical;');
+      // Gutter rows match the textarea's: fixed line height, no wrapping. The
+      // wrapper carries the resize (CSS resize does nothing on iOS Safari).
+      const editorWrap = el('div', 'display:flex;height:150px;resize:vertical;overflow:hidden;'
+        + `${FIELD}line-height:${LINE_PX}px;`);
+      const gutter = el('div', 'flex:none;min-width:24px;padding:2px 0 24px;overflow:hidden;'
+        + 'background:#1a1a1a;color:#666;text-align:right;user-select:none;border-right:1px solid #333;');
+      const editor = el('textarea', `${FIELD}flex:1;min-width:0;height:100%;box-sizing:border-box;`
+        + `border:none;margin:0;padding:2px 4px;resize:none;line-height:${LINE_PX}px;white-space:pre;`
+        + 'overflow:auto;');
+      editor.wrap = 'off';
       editor.spellcheck = false;
       editor.placeholder = '# turn 1\nU5\nP1 S2\nP3 S2 > P1\nattack\n# ...\nend auto';
       editor.value = control.text;
       editor.oninput = () => {
         control.text = editor.value;
         store.set('khAbility.script', control.text);
+        renderGutter();
+        markDirty();
       };
+      editor.addEventListener('scroll', () => { gutter.scrollTop = editor.scrollTop; });
+      editorWrap.append(gutter, editor);
 
       const file = el('input');
       file.type = 'file';
@@ -718,8 +757,39 @@
         saveRecordings(all);
         fillRecordings();
       };
+      // Same name replaces that recording, like Import.
+      const saveAs = (suggest) => {
+        const name = window.prompt('Tên bản ghi:', suggest || '')?.trim();
+        if (!name) return;
+        const all = loadRecordings();
+        const id = Object.keys(all).find((key) => all[key].name === name);
+        if (id && !window.confirm(`Ghi đè "${name}"?`)) return;
+        const key = id || String(Date.now());
+        all[key] = { name, recordedAt: Date.now(), endedBy: 'save', text: editor.value };
+        const ok = saveRecordings(all);
+        fillRecordings(key);
+        logLine(ok ? `lưu ${name}` : 'lưu thất bại (localStorage đầy?)');
+      };
+      const saveButton = el('button', BUTTON, 'Lưu');
+      saveButton.title = 'Ghi đè bản ghi đang chọn bằng script trong editor';
+      saveButton.onclick = () => {
+        const all = loadRecordings();
+        const picked = all[recPick.value];
+        if (!picked || recPick.value === DRAFT_ID) { saveAs(picked && recPick.value !== DRAFT_ID ? picked.name : ''); return; }
+        all[recPick.value] = { ...picked, recordedAt: Date.now(), text: editor.value };
+        const ok = saveRecordings(all);
+        fillRecordings(recPick.value);
+        logLine(ok ? `lưu ${picked.name}` : 'lưu thất bại (localStorage đầy?)');
+      };
+      const saveAsButton = el('button', BUTTON, 'Lưu mới');
+      saveAsButton.onclick = () => saveAs();
+      recPick.onchange = () => markDirty();
+      // * = editor differs from the selected recording.
+      const dirtyMark = el('span', 'width:7px;flex:none;color:#fb3;');
+      dirtyMark.title = 'Editor khác bản ghi đang chọn (chưa lưu)';
       const recRow = el('div', 'display:flex;gap:4px;align-items:center;');
-      recRow.append(el('span', '', 'bản ghi'), recPick, loadButton, dropButton);
+      recRow.append(el('span', '', 'bản ghi'), recPick, dirtyMark, loadButton, saveButton, saveAsButton,
+        dropButton);
 
       // Moves recordings + boss links to another browser (Zen -> iPhone).
       const backupFile = el('input');
@@ -761,28 +831,75 @@
       restartButton.onclick = () => scriptRestart();
       const stopButton = el('button', BUTTON, 'Stop');
       stopButton.onclick = () => scriptStop();
-      const controls = el('div', 'display:flex;gap:4px;align-items:center;flex-wrap:wrap;');
-      controls.append(el('span', '', 'dòng'), lineInput, resumeButton, restartButton, stopButton,
-        el('span', 'flex:1;'), importButton, exportButton, file);
+      const autoStartButton = el('button', BUTTON, 'Auto start');
+      autoStartButton.title = 'Tắt: vào trận ở Script mode thì chờ Resume / Từ đầu'
+        + ' (host / leech vẫn tự chạy)';
+      autoStartButton.onclick = () => {
+        control.autoStart = !control.autoStart;
+        store.set('khAbility.autoStart', control.autoStart ? '1' : '0');
+        logLine(`auto start ${control.autoStart ? 'bật' : 'tắt'}`);
+        refresh();
+      };
+      const errorAutoButton = el('button', BUTTON, 'Lỗi → Auto');
+      errorAutoButton.title = 'Bật: script gặp lỗi (dòng sai, request lỗi, chết / đổi người, hết script)'
+        + ' thì Auto đánh nốt trận thay vì pause';
+      errorAutoButton.onclick = () => {
+        control.errorAuto = !control.errorAuto;
+        store.set('khAbility.errorAuto', control.errorAuto ? '1' : '0');
+        logLine(`lỗi → auto ${control.errorAuto ? 'bật' : 'tắt'}`);
+        refresh();
+      };
+      const runRow = el('div', 'display:flex;gap:4px;align-items:center;');
+      runRow.append(el('span', '', 'dòng'), lineInput, resumeButton, restartButton, stopButton);
+      const optionRow = el('div', 'display:flex;gap:4px;align-items:center;');
+      optionRow.append(autoStartButton, errorAutoButton, el('span', 'flex:1;'), importButton, exportButton,
+        file);
 
       const statusEl = el('div', 'min-height:15px;white-space:pre-wrap;');
-      scriptBox.append(editor, controls, recRow, backupRow, statusEl);
+      scriptBox.append(editorWrap, runRow, optionRow, recRow, statusEl);
 
-      const bossText = el('span', 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;'
-        + 'white-space:nowrap;');
-      const forgetButton = el('button', BUTTON, 'Quên');
-      forgetButton.onclick = () => {
-        const all = loadBossScripts();
-        if (!bossLink.key || !all[bossLink.key]) return;
-        delete all[bossLink.key];
-        saveBossScripts(all);
-        logLine(`quên script của ${bossLink.key}`);
-        refresh();
-        renderMap();
-      };
-      const bossRow = el('div', 'display:none;gap:4px;align-items:center;padding:3px 6px;'
+      // Badges: boss, party, script, where the script came from.
+      const bossRow = el('div', 'display:none;flex-wrap:wrap;gap:4px;align-items:center;padding:3px 6px;'
         + 'border-bottom:1px solid #444;');
-      bossRow.append(bossText, forgetButton);
+
+      // Settings popup body; toggleSettings puts it in its own window.
+      const settingsPane = el('div', 'flex:1;min-height:0;display:flex;flex-direction:column;gap:6px;'
+        + 'overflow:auto;padding:4px 6px;');
+      const targetButtons = {};
+      const targetRow = el('div', 'display:flex;gap:4px;align-items:center;');
+      targetRow.title = 'Mục tiêu khi đánh/skill: Game = theo game, Nhỏ = máu tối đa thấp nhất trước, '
+        + 'Boss = máu tối đa cao nhất trước';
+      targetRow.append(el('span', 'flex:1;', 'mục tiêu'));
+      [['game', 'Game'], ['small', 'Nhỏ'], ['big', 'Boss']].forEach(([mode, text]) => {
+        const button = el('button', BUTTON, text);
+        button.onclick = () => {
+          CONFIG.targetMode = mode;
+          store.set('khAbility.targetMode', mode);
+          refresh();
+        };
+        targetButtons[mode] = button;
+        targetRow.append(button);
+      });
+      const mapHead = el('div', 'display:flex;gap:4px;align-items:center;border-top:1px solid #444;'
+        + 'padding-top:6px;');
+      mapHead.append(el('span', 'flex:1;', 'script map'));
+      [['party', 'Party'], ['boss', 'Boss']].forEach(([name, text]) => {
+        const button = el('button', BUTTON, text);
+        button.onclick = () => {
+          mapTab = name;
+          mapMsg.textContent = '';
+          renderMap();
+        };
+        mapTabs[name] = button;
+        mapHead.append(button);
+      });
+      mapBody = el('div', 'display:flex;flex-direction:column;gap:3px;');
+      const mapFoot = el('div', '');
+      mapFoot.append(mapMsg, el('div', 'color:#888;',
+        'thứ tự: boss (đúng party) > per-raid > party; đổi xong trận sau tự load'));
+      backupRow.style.borderTop = '1px solid #444';
+      backupRow.style.paddingTop = '6px';
+      settingsPane.append(targetRow, mapHead, mapBody, mapFoot, backupRow);
 
       const pre = 'margin:0;padding:4px 6px;white-space:pre-wrap;overflow:auto;';
       const partyEl = el('pre', `${pre}border-bottom:1px solid #444;max-height:35vh;`
@@ -812,12 +929,13 @@
       root.append(head, body);
       document.body.appendChild(root);
       ui = {
-        head, recButton, modeButtons, scriptBox, editor, lineInput, recPick, statusEl, partyEl, logEl,
-        bossRow, bossText, forgetButton,
+        head, stateDot, recButton, modeButtons, scriptBox, editor, gutter, dirtyMark, lineInput, recPick,
+        statusEl, partyEl, logEl, autoStartButton, errorAutoButton, bossRow, settingsPane, targetButtons,
         tabButtons, abilityPane, loopPane, loopDot
       };
       loopHooks.mount?.(loopPane, loopDot);
       fillRecordings();
+      renderGutter();
       const saved = (() => {
         try { return JSON.parse(store.get(PANEL_POS_KEY, 'null')); } catch (_) { return null; }
       })();
@@ -831,6 +949,89 @@
     // there, so expanding it opens upwards instead of running off the frame.
     const PANEL_POS_KEY = 'khAbility.panelPos';
     const TAB_KEY = 'khAbility.tab';
+
+    // Settings popup: moved by its header, sized by the corner grip (CSS
+    // resize does nothing on iOS Safari). Kept across loads (old Map popup key).
+    const SETTINGS_POS_KEY = 'khAbility.mapPos';
+    let settingsRoot = null;
+    const placeSettings = (left, top, width, height) => {
+      const w = Math.min(Math.max(280, width), window.innerWidth);
+      Object.assign(settingsRoot.style, {
+        width: `${w}px`,
+        left: `${Math.min(Math.max(0, left), Math.max(0, window.innerWidth - w))}px`,
+        top: `${Math.min(Math.max(0, top), Math.max(0, window.innerHeight - 40))}px`
+      });
+      if (height != null) {
+        const h = Math.min(Math.max(120, height), window.innerHeight);
+        Object.assign(settingsRoot.style, { height: `${h}px`, maxHeight: 'none' });
+      }
+    };
+    const saveSettingsPos = () => {
+      const box = settingsRoot.getBoundingClientRect();
+      store.set(SETTINGS_POS_KEY, JSON.stringify({
+        left: box.left, top: box.top, width: box.width,
+        height: settingsRoot.style.height ? box.height : null
+      }));
+    };
+    const dragBy = (handle, onMove) => {
+      handle.addEventListener('pointerdown', (event) => {
+        if (event.button !== 0 || event.target.closest('button')) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const box = settingsRoot.getBoundingClientRect();
+        const x0 = event.clientX;
+        const y0 = event.clientY;
+        handle.setPointerCapture(event.pointerId);
+        const move = (e) => onMove(box, e.clientX - x0, e.clientY - y0);
+        const up = () => {
+          handle.removeEventListener('pointermove', move);
+          handle.removeEventListener('pointerup', up);
+          handle.removeEventListener('pointercancel', up);
+          saveSettingsPos();
+        };
+        handle.addEventListener('pointermove', move);
+        handle.addEventListener('pointerup', up);
+        handle.addEventListener('pointercancel', up);
+      });
+    };
+    function toggleSettings() {
+      if (settingsRoot) {
+        settingsRoot.remove();
+        settingsRoot = null;
+        return;
+      }
+      if (!ensure()) return;
+      settingsRoot = el('div', 'position:fixed;z-index:2147483647;max-height:90vh;display:flex;'
+        + 'flex-direction:column;background:rgba(0,0,0,.94);color:#ddd;'
+        + 'font:11px/1.35 Consolas,monospace;border:1px solid #555;border-radius:4px;');
+      ['keydown', 'keyup', 'keypress'].forEach((type) =>
+        settingsRoot.addEventListener(type, (event) => event.stopPropagation()));
+      const head = el('div', 'display:flex;gap:4px;align-items:center;padding:3px 6px;background:#222;'
+        + 'cursor:move;user-select:none;touch-action:none;');
+      head.title = 'Kéo để di chuyển';
+      dragBy(head, (box, dx, dy) => placeSettings(box.left + dx, box.top + dy, box.width));
+      const back = el('button', BUTTON, '← Quay lại');
+      back.onclick = () => toggleSettings();
+      head.append(back, el('span', 'flex:1;', 'Cài đặt'));
+      const grip = el('div', 'position:absolute;right:0;bottom:0;width:14px;height:14px;'
+        + 'cursor:nwse-resize;touch-action:none;background:linear-gradient(135deg,transparent 55%,#888 55%);');
+      grip.title = 'Kéo để đổi cỡ';
+      dragBy(grip, (box, dx, dy) => placeSettings(box.left, box.top, box.width + dx, box.height + dy));
+      settingsRoot.append(head, ui.settingsPane, grip);
+      document.body.appendChild(settingsRoot);
+      const saved = (() => {
+        try { return JSON.parse(store.get(SETTINGS_POS_KEY, 'null')); } catch (_) { return null; }
+      })();
+      if (Number.isFinite(saved?.left) && Number.isFinite(saved?.top) && Number.isFinite(saved?.width)) {
+        placeSettings(saved.left, saved.top, saved.width, Number.isFinite(saved.height) ? saved.height : null);
+      } else {
+        const width = Math.min(520, window.innerWidth * 0.96);
+        placeSettings((window.innerWidth - width) / 2, window.innerHeight * 0.06, width);
+      }
+      mapMsg.textContent = '';
+      renderMap();
+      refresh();
+    }
     let placed = false;
     let pinned = false;
     const place = (left, top) => {
@@ -876,6 +1077,31 @@
         })
         : [el('option', '', '(chưa có)')]));
       if (all.some(([id]) => id === keep)) ui.recPick.value = keep;
+      markDirty();
+    }
+
+    function markDirty() {
+      if (!ui) return;
+      const picked = loadRecordings()[ui.recPick.value];
+      ui.dirtyMark.textContent = picked && picked.text !== ui.editor.value ? '*' : '';
+    }
+
+    // Line numbers; green = next line (control.pointer), red = line paused on an error.
+    function renderGutter() {
+      if (!ui) return;
+      const count = Math.max(1, ui.editor.value.split('\n').length);
+      const rows = ui.gutter.children;
+      while (rows.length < count) {
+        ui.gutter.append(el('div', `padding:0 4px;height:${LINE_PX}px;`, String(rows.length + 1)));
+      }
+      while (rows.length > count) ui.gutter.lastChild.remove();
+      const bad = control.paused && !control.paused.waiting ? control.paused.index : -1;
+      for (let i = 0; i < count; i += 1) {
+        const mark = i === bad ? ['#f77', '#4a1f1f'] : i === control.pointer ? ['#9f9', '#1f3a26'] : ['', ''];
+        rows[i].style.color = mark[0];
+        rows[i].style.background = mark[1];
+      }
+      ui.gutter.scrollTop = ui.editor.scrollTop;
     }
 
     // Merge: entries from the backup replace same-id ones, the rest stay.
@@ -904,10 +1130,9 @@
         + ` (từ ${String(data.at || '?').slice(0, 10)})`);
     }
 
-    // Map popup: script per party and per boss, saved on every change and
-    // read at the next engage. A key is fixed once added (delete + add to
-    // rename). Any edit pins a boss entry, so learning leaves it alone.
-    let mapRoot = null;
+    // Script map (settings view): script per party and per boss, saved on
+    // every change and read at the next engage. A key is fixed once added
+    // (delete + add to rename).
     let mapBody = null;
     let mapTab = 'party';
     let mapContext = null;
@@ -930,12 +1155,21 @@
       if (gone) select.style.color = '#f77';
       return select;
     };
-    const partySelect = (value, blank) => {
-      const select = el('select', `${FIELD}width:56px;flex:none;`);
-      if (blank) option(select, '', blank);
-      PARTY_LABELS.forEach((label) => option(select, label, label));
-      select.value = value || '';
-      return select;
+    const partyInput = (value, placeholder) => {
+      const input = el('input', `${FIELD}width:40px;flex:none;`);
+      input.placeholder = placeholder;
+      input.value = value || '';
+      return input;
+    };
+    // -> 'A9', '' for an empty field, or null (and a message) for a bad one.
+    const readParty = (input) => {
+      const text = input.value.trim().toUpperCase();
+      const m = text.match(/^([A-G])(\d{1,2})$/);
+      const label = m ? `${m[1]}${Number(m[2])}` : null;
+      const ok = !text || PARTY_LABELS.includes(label);
+      input.style.borderColor = ok ? '' : '#f77';
+      if (!ok) mapMsg.textContent = `party "${input.value.trim()}" không hợp lệ (A1-G12)`;
+      return ok ? (label || '') : null;
     };
     const keyCell = (text, here, width) => {
       const cell = el('span', `${width};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;`
@@ -979,12 +1213,15 @@
           return row;
         });
       const add = mapRow();
-      const key = partySelect(bossLink.party || 'A1');
+      const key = partyInput(bossLink.party, 'A9');
       const value = scriptSelect('auto', recordings);
       add.append(key, value, addButton(() => {
+        const label = readParty(key);
+        if (label == null) return;
+        if (!label) { mapMsg.textContent = 'nhập party (A1-G12)'; return; }
         const map = loadPartyScripts();
-        if (map[key.value]) { mapMsg.textContent = `${key.value} đã có, sửa value ở trên`; return; }
-        map[key.value] = { recId: value.value, at: Date.now() };
+        if (map[label]) { mapMsg.textContent = `${label} đã có, sửa value ở trên`; return; }
+        map[label] = { recId: value.value, at: Date.now() };
         savePartyScripts(map);
         renderMap();
       }));
@@ -993,10 +1230,10 @@
 
     const bossMapRows = (recordings) => {
       const all = loadBossScripts();
-      const pin = (key, patch) => {
+      const edit = (key, patch) => {
         const map = loadBossScripts();
         if (!map[key]) { renderMap(); return; }
-        map[key] = { ...map[key], ...patch, pinned: true, at: Date.now() };
+        map[key] = { ...map[key], ...patch, at: Date.now() };
         saveBossScripts(map);
         refresh();
         renderMap();
@@ -1005,15 +1242,13 @@
         const entry = all[key];
         const row = mapRow();
         const value = scriptSelect(entry.recId, recordings);
-        value.onchange = () => pin(key, { recId: value.value });
-        const party = partySelect(entry.party, '—');
-        party.onchange = () => pin(key, { party: party.value || null });
-        const cell = keyCell(key, key === bossLink.key, 'flex:1.3;min-width:0');
-        if (!entry.pinned) {
-          cell.style.color = key === bossLink.key ? '#9f9' : '#999';
-          cell.title = `${key} (tự nhớ, sửa để ghim)`;
-        }
-        row.append(cell, value, party, removeButton(() => {
+        value.onchange = () => edit(key, { recId: value.value });
+        const party = partyInput(entry.party, '—');
+        party.onchange = () => {
+          const label = readParty(party);
+          if (label != null) edit(key, { party: label || null });
+        };
+        row.append(keyCell(key, key === bossLink.key, 'flex:1.3;min-width:0'), value, party, removeButton(() => {
           const map = loadBossScripts();
           delete map[key];
           saveBossScripts(map);
@@ -1029,13 +1264,15 @@
       const current = el('button', BUTTON, 'hiện tại');
       current.onclick = () => { key.value = bossLink.key || ''; };
       const value = scriptSelect('auto', recordings);
-      const party = partySelect('', '—');
+      const party = partyInput('', '—');
       add.append(key, current, value, party, addButton(() => {
         const name = key.value.trim();
+        const label = readParty(party);
         const map = loadBossScripts();
+        if (label == null) return;
         if (!name) { mapMsg.textContent = 'nhập tên boss (Tên Lv120)'; return; }
         if (map[name]) { mapMsg.textContent = `${name} đã có, sửa value ở trên`; return; }
-        map[name] = { recId: value.value, party: party.value || null, pinned: true, at: Date.now() };
+        map[name] = { recId: value.value, party: label || null, at: Date.now() };
         saveBossScripts(map);
         refresh();
         renderMap();
@@ -1044,49 +1281,12 @@
     };
 
     function renderMap() {
-      if (!mapRoot) return;
+      if (!mapBody) return;
       Object.entries(mapTabs).forEach(([name, button]) => {
         button.style.background = name === mapTab ? '#2a6' : '#444';
       });
       const recordings = loadRecordings();
       mapBody.replaceChildren(...(mapTab === 'party' ? partyMapRows(recordings) : bossMapRows(recordings)));
-    }
-
-    function toggleMap() {
-      if (mapRoot) {
-        mapRoot.remove();
-        mapRoot = null;
-        return;
-      }
-      mapRoot = el('div', 'position:fixed;top:6vh;left:50%;transform:translateX(-50%);'
-        + 'z-index:2147483647;width:min(520px,96vw);max-height:80vh;display:flex;flex-direction:column;'
-        + 'background:rgba(0,0,0,.94);color:#ddd;font:11px/1.35 Consolas,monospace;'
-        + 'border:1px solid #555;border-radius:4px;');
-      ['keydown', 'keyup', 'keypress'].forEach((type) =>
-        mapRoot.addEventListener(type, (event) => event.stopPropagation()));
-      const head = el('div', 'display:flex;gap:4px;align-items:center;padding:3px 6px;background:#222;');
-      head.append(el('span', 'flex:1;', 'Script map'));
-      [['party', 'Party'], ['boss', 'Boss']].forEach(([name, text]) => {
-        const button = el('button', BUTTON, text);
-        button.onclick = () => {
-          mapTab = name;
-          mapMsg.textContent = '';
-          renderMap();
-        };
-        mapTabs[name] = button;
-        head.append(button);
-      });
-      const close = el('button', BUTTON, '×');
-      close.onclick = () => toggleMap();
-      head.append(close);
-      mapBody = el('div', 'display:flex;flex-direction:column;gap:3px;padding:4px 6px;overflow:auto;');
-      const foot = el('div', 'padding:2px 6px 4px;');
-      foot.append(mapMsg, el('div', 'color:#888;',
-        'thứ tự: boss ghim (đúng party) > per-raid > boss tự nhớ > party'));
-      mapRoot.append(head, mapBody, foot);
-      document.body.appendChild(mapRoot);
-      mapMsg.textContent = '';
-      renderMap();
     }
 
     const refresh = () => {
@@ -1112,16 +1312,37 @@
       ui.loopPane.style.display = tab === 'loop' ? 'flex' : 'none';
       ui.scriptBox.style.display = control.mode === 'script' ? 'flex' : 'none';
       ui.bossRow.style.display = bossLink.key || bossLink.party ? 'flex' : 'none';
-      const source = { pinned: ' (ghim)', raid: ' (per-raid)', party: ` (party ${bossLink.party})` }[
-        bossLink.bound?.source] || '';
-      ui.bossText.textContent = `${bossLink.key ?? '?'}${bossLink.party ? ` [${bossLink.party}]` : ''}`
-        + ` → ${bossLink.recName ?? 'chưa có script'}${source}`;
-      ui.forgetButton.style.display = bossLink.key && loadBossScripts()[bossLink.key] ? '' : 'none';
+      const source = { boss: 'map', raid: 'per-raid', party: `party ${bossLink.party}` }[
+        bossLink.bound?.source];
+      const badge = (text, background) => {
+        const node = el('span', `padding:0 5px;border-radius:3px;background:${background};max-width:100%;`
+          + 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;', text);
+        node.title = text;
+        return node;
+      };
+      ui.bossRow.replaceChildren(...[
+        badge(bossLink.key ?? '?', '#2d3550'),
+        bossLink.party && badge(bossLink.party, '#3d3550'),
+        badge(`→ ${bossLink.recName ?? 'chưa có script'}`, bossLink.recName ? '#1f4a2c' : '#4a3a1f'),
+        source && badge(source, '#333')
+      ].filter(Boolean));
       const context = `${bossLink.key}|${bossLink.party}`;
       if (context !== mapContext) {
         mapContext = context;
-        if (!mapRoot?.contains(document.activeElement)) renderMap();
+        if (settingsRoot && !settingsRoot.contains(document.activeElement)) renderMap();
       }
+      Object.entries(ui.targetButtons).forEach(([mode, button]) => {
+        button.style.background = CONFIG.targetMode === mode ? '#2a6' : '#444';
+      });
+      // Grey idle, green running, yellow waiting for Resume, red paused on an error.
+      const [dot, dotTitle] = control.paused
+        ? (control.paused.waiting ? ['#db3', 'chờ Resume / Từ đầu'] : ['#e44', 'pause do lỗi'])
+        : control.active ? ['#2c6', 'script đang chạy'] : ['#555', 'không chạy script'];
+      ui.stateDot.style.background = dot;
+      ui.stateDot.title = dotTitle;
+      renderGutter();
+      ui.autoStartButton.style.background = control.autoStart ? '#2a6' : '#444';
+      ui.errorAutoButton.style.background = control.errorAuto ? '#2a6' : '#444';
       if (document.activeElement !== ui.lineInput) ui.lineInput.value = String(control.pointer + 1);
       ui.statusEl.textContent = status.text;
       ui.statusEl.style.color = status.error ? '#f77' : '#9f9';
@@ -1139,12 +1360,21 @@
       const start = all.slice(0, index).reduce((sum, line) => sum + line.length + 1, 0);
       ui.editor.focus();
       ui.editor.setSelectionRange(start, start + (all[index] || '').length);
-      ui.editor.scrollTop = Math.max(0, (index - 3) * 15);
+      ui.editor.scrollTop = Math.max(0, (index - 3) * LINE_PX);
     };
 
     return {
-      ensure, refresh, selectLine, recordings: fillRecordings, map: toggleMap,
-      editorText(text) { if (ui) ui.editor.value = text; },
+      ensure, refresh, selectLine, recordings: fillRecordings, map: toggleSettings,
+      // Selects the recording holding this text, so the * mark stays honest.
+      editorText(text) {
+        if (!ui) return;
+        ui.editor.value = text;
+        const all = loadRecordings();
+        const id = Object.keys(all).find((key) => key !== DRAFT_ID && all[key].text === text);
+        if (id) ui.recPick.value = id;
+        renderGutter();
+        markDirty();
+      },
       // For a panel built before the quest loop section registered its mount.
       mountLoop() { if (ui) loopHooks.mount?.(ui.loopPane, ui.loopDot); },
       status(text, error = false) {
@@ -1177,6 +1407,7 @@
     control.waiter = null;
     control.paused = null;
     if (waiter) waiter(how);
+    overlay.refresh();
   };
 
   // A run in flight aborts via stale(); clearing the token re-enters the battle
@@ -1205,6 +1436,7 @@
     self.mode = mode;
     if (persist) store.set('khAbility.mode', mode);
     control.handedOff = null;
+    control.handBack = null;
     control.restart = false;
     if (control.waiter) release('stop');
     self.lastSceneToken = null;
@@ -1248,6 +1480,7 @@
     control.pointer = index;
     control.stopRequested = false;
     control.handedOff = null;
+    control.handBack = null;
     overlay.status(`▶ từ L${index + 1}`);
     if (control.waiter) release('resume');
     else self.lastSceneToken = null;
@@ -1267,6 +1500,7 @@
     control.restart = true;
     control.pointer = 0;
     control.handedOff = null;
+    control.handBack = null;
     control.stopRequested = false;
     overlay.clearLog();
     overlay.status('▶ từ L1');
@@ -1523,6 +1757,59 @@
   const enemyDown = (e) => e == null || typeof e !== 'object' || !Object.keys(e).length
     || (e.hp != null && Number(e.hp) <= 0);
 
+  // Client: getBattleResult(id, questType) = Monitor.checkPath(15) + POST
+  // /a_battles/:id/result; the result scene waits on it (~1 s). The hooked call
+  // for a prefetched id returns the early request's own object, once. State on
+  // window: a second copy of this script must hand out the first one's request,
+  // or the server sees a second claim.
+  const resultPrefetch = (window.__khResultPrefetch ||= { battleId: null, promise: null, at: 0 });
+  let resultHookInstalled = false;
+  const installResultHook = () => {
+    if (resultHookInstalled) return true;
+    let proto = null;
+    try { proto = Object.getPrototypeOf(kh.createInstance('apiABattles')); } catch (_) {}
+    if (!proto || typeof proto.getBattleResult !== 'function') return false;
+    resultHookInstalled = true;
+    if (proto.__khResultHook) return true;
+    proto.__khResultHook = true;
+    const original = proto.getBattleResult;
+    proto.getBattleResult = function (battleId, ...rest) {
+      const early = resultPrefetch.promise;
+      if (!early || String(resultPrefetch.battleId) !== String(battleId)
+        || Date.now() - resultPrefetch.at > CONFIG.prefetchResultTtlMs) {
+        return original.call(this, battleId, ...rest);
+      }
+      resultPrefetch.promise = null;
+      try { kh.createInstance('Monitor').checkPath(15); } catch (_) {}
+      console.info('[Kamihime] result scene took the early /result of battle', battleId,
+        `(${Date.now() - resultPrefetch.at} ms after it was sent)`);
+      return early;
+    };
+    return true;
+  };
+
+  // Once per battle. A stage clear read without stage info shows the next
+  // stage's enemies alive, so all enemies down is required.
+  const prefetchResult = (battleId, questType, state) => {
+    if (!CONFIG.prefetchResult || String(resultPrefetch.battleId) === String(battleId)) return;
+    const enemies = Array.isArray(state?.enemy) ? state.enemy : [];
+    if (!enemies.length || !enemies.every(enemyDown) || onResultRoute()) return;
+    if (!installResultHook()) return;
+    let promise = null;
+    try {
+      promise = kh.createInstance('apiABattles')._http.post(
+        { url: `/a_battles/${battleId}/result`, json: { quest_type: questType } });
+    } catch (_) {}
+    if (!promise || typeof promise.then !== 'function') return;
+    Object.assign(resultPrefetch, { battleId, promise, at: Date.now() });
+    // Failed: the client sends its own.
+    promise.then(() => {}, () => {
+      if (resultPrefetch.promise === promise) resultPrefetch.promise = null;
+      logLine(`/result gửi sớm lỗi: để client tự gửi`);
+    });
+    logLine(`trận ${battleId}: gửi /result sớm`);
+  };
+
   // Has a raid we can't act in ended?
   //   'enemy-dead'     every enemy slot empty or at 0 HP
   //   'result-pending' a new unverified result since the hold began (winner unknown)
@@ -1637,7 +1924,12 @@
       try { out.support = await sendSupportRequest(); } catch (e) { out.support = { error: String(e) }; }
       if (out.support?.sent) supportAt = Date.now();
     }
-    await sleep(CONFIG.reloadDelayMs);
+    // A won quest goes to q_003 by itself ~0.4 s after the last hit; the flat
+    // wait held every loop run's outcome 1.5 s (recorded 2026-12-05).
+    const settleUntil = Date.now() + CONFIG.reloadDelayMs;
+    while (Date.now() < settleUntil && !(outcome !== 'defeat' && battleGone())) {
+      await sleep(100);
+    }
     // A defeat is judged on the scene alone: a btn_retry on the wiped party's
     // screen must not skip the hold.
     if (outcome === 'defeat' ? !activeScene() : battleGone()) {
@@ -1673,17 +1965,20 @@
   };
 
   // Bound for the battle, so the mode in use before comes back after it.
-  // Unsaved editor text is never replaced: that battle runs Auto. Off (hand
-  // play) is left alone. source: 'pinned' | 'raid' | 'learned' | 'party'.
+  // Loads without asking; unsaved editor text is kept as the DRAFT_ID
+  // recording first. Off (hand play) is left alone.
+  // source: 'boss' | 'raid' | 'party'.
   const applyPlan = (plan, battleId, token, label, source) => {
     if (control.mode === 'off') return;
     const recordings = loadRecordings();
     const rec = plan.mode === 'script' ? recordings[plan.recId] : null;
-    let mode = rec?.text ? 'script' : 'auto';
+    const mode = rec?.text ? 'script' : 'auto';
     if (mode === 'script' && control.text !== rec.text && control.text.trim()
       && !Object.values(recordings).some((r) => r.text === control.text)) {
-      logLine(`${label}: editor có script chưa lưu, không thay bằng "${rec.name}" -> Auto`);
-      mode = 'auto';
+      recordings[DRAFT_ID] = { name: DRAFT_NAME, recordedAt: Date.now(), endedBy: 'draft', text: control.text };
+      const kept = saveRecordings(recordings);
+      overlay.recordings();
+      logLine(`${label}: script chưa lưu ${kept ? `cất vào "${DRAFT_NAME}"` : 'không cất được'}`);
     }
     bossLink.bound = {
       battleId, mode, prevMode: control.mode === mode ? null : control.mode, source,
@@ -1699,16 +1994,15 @@
       overlay.editorText(control.text);
       control.pointer = 0;
     }
-    const how = { pinned: 'boss ghim', raid: 'per-raid', learned: 'boss đã nhớ',
-      party: `party ${bossLink.party}` }[source] || source;
+    const how = { boss: 'map boss', raid: 'per-raid', party: `party ${bossLink.party}` }[source] || source;
     logLine(`${label}: ${how} -> ${mode === 'script' ? `"${rec.name}"` : 'Auto'}`);
   };
 
-  // Once per battle, the first of: the boss's pinned entry (if its party is
-  // the one in use), the hoster's / Leecher's per-raid pick, the boss's
-  // learned entry, the party's entry. Load + Resume / Từ đầu in it then
-  // stick. Learns whichever saved script Script mode runs on the boss unless
-  // a pick loaded it. Returns the state it read.
+  // Once per battle, the first of: the boss's map entry (if its party is
+  // the one in use), the hoster's / Leecher's per-raid pick, the party's
+  // entry. Load + Resume / Từ đầu in it then
+  // stick. Nothing is saved here: entries come from the Map popup only.
+  // Returns the state it read.
   const pickBossScript = async (battleId, questType) => {
     // setMode clears the token, which would re-enter this battle after a Stop.
     const token = self.lastSceneToken;
@@ -1733,32 +2027,17 @@
     const links = loadBossScripts();
     const savedIdOf = (text) => Object.keys(recordings).find((id) => recordings[id].text === text);
     const entry = key ? links[key] : null;
-    if (entry && !entry.pinned && !recordings[entry.recId]) {
-      delete links[key];
-      saveBossScripts(links);
-      logLine(`${key}: script đã nhớ bị xóa, bỏ`);
-    }
     if (bossLink.bound?.battleId !== battleId) {
       const pick = (() => {
-        if (entry?.pinned) {
+        if (entry) {
           const plan = entryPlan(entry, recordings);
-          if (!plan) logLine(`${key}: script đã ghim bị xóa, bỏ qua`);
+          if (!plan) logLine(`${key}: script trong map bị xóa, bỏ qua`);
           else if (entry.party && entry.party !== bossLink.party) {
-            logLine(`${key}: sai party ${bossLink.party ?? '?'}, ghim cần ${entry.party}`);
-          } else return { plan, source: 'pinned' };
+            logLine(`${key}: sai party ${bossLink.party ?? '?'}, map cần ${entry.party}`);
+          } else return { plan, source: 'boss' };
         }
         const raid = providerPlan(battleId);
         if (raid) return { plan: raid, source: 'raid' };
-        const learned = entry && !entry.pinned ? entryPlan(links[key], recordings) : null;
-        if (learned) {
-          // Unsaved editor text stays and runs (no fallback to Auto here).
-          const text = recordings[learned.recId].text;
-          if (control.text !== text && control.text.trim() && savedIdOf(control.text) == null) {
-            logLine(`${key}: editor có script chưa lưu, không thay bằng "${learned.name}"`);
-            return null;
-          }
-          return { plan: learned, source: 'learned' };
-        }
         const byParty = bossLink.party ? loadPartyScripts()[bossLink.party] : null;
         if (byParty) {
           const plan = entryPlan(byParty, recordings);
@@ -1778,15 +2057,6 @@
       logLine(`${label}: chưa có script -> Auto`);
     }
     const bound = bossLink.bound?.battleId === battleId ? bossLink.bound : null;
-    if (key && control.mode === 'script' && !links[key]?.pinned) {
-      const id = savedIdOf(control.text);
-      if (id != null && links[key]?.recId !== id
-        && (!bound || bound.source === 'learned' || bound.recId !== id)) {
-        links[key] = { recId: id, at: Date.now() };
-        saveBossScripts(links);
-        logLine(`${key}: nhớ "${recordings[id].name}"`);
-      }
-    }
     if (bound) bossLink.recName = bound.mode === 'script' ? bound.name : 'Auto';
     else if (control.mode === 'script') bossLink.recName = recordings[savedIdOf(control.text)]?.name ?? null;
     overlay.refresh();
@@ -1834,6 +2104,7 @@
       result.lastStage = fresh?.stage ?? null;
       const done = !(current != null && max != null && current < max);
       if (!done) logLine(`stage clear -> stage ${current}/${max}`);
+      else prefetchResult(battleId, questType, fresh);
       return { done, state: fresh };
     };
 
@@ -1861,6 +2132,34 @@
       return { verdict: 'wait', state: fresh };
     };
 
+    // `target` = index into state.enemy = KHEnemyStatusBar.index; getTarget()
+    // is the bar showing target_icon, -1 if none. Ranked by hpmax so a boss
+    // at low HP doesn't jump ahead of the adds. state.enemy is a full read
+    // per turn: an add killed mid-turn stays picked until the next one.
+    const markTarget = (index) => {
+      try {
+        const bars = (world?.enemyStatusBarList || []).filter((bar) => bar && bar.ui);
+        const bar = bars.find((b) => b.index === index);
+        if (!bar || bar.isTarget()) return;
+        bars.forEach((b) => b.untarget());
+        ccui.helper.seekWidgetByName(bar.ui, kh.ENEMY_STATUS_BAR_ELEMENT_NAMES.TARGET).setVisible(true);
+      } catch (_) {}
+    };
+    const enemyTargetFor = (state) => {
+      const own = typeof world?.getTarget === 'function' ? world.getTarget() : -1;
+      if (CONFIG.targetMode !== 'small' && CONFIG.targetMode !== 'big') return own;
+      const alive = (Array.isArray(state?.enemy) ? state.enemy : [])
+        .map((enemy, index) => ({ enemy, index, max: Number(enemy?.hpmax) }))
+        .filter(({ enemy, max }) => !enemyDown(enemy) && max > 0);
+      if (alive.length < 2) return own;
+      const sign = CONFIG.targetMode === 'small' ? 1 : -1;
+      alive.sort((a, b) => sign * (a.max - b.max)
+        || Number(a.enemy.hp) - Number(b.enemy.hp) || a.index - b.index);
+      markTarget(alive[0].index);
+      return alive[0].index;
+    };
+    const targetText = (index) => (CONFIG.targetMode !== 'game' && index >= 0 ? ` -> E${index + 1}` : '');
+
     const abilityObjectAt = (position, slot) => {
       try { return world?.characterAbilityList?.[position]?.[slot] || null; } catch (_) { return null; }
     };
@@ -1883,6 +2182,7 @@
     const readySummon = (state) => {
       if (soulDown(state)) return null;
       const turns = state?.status?.summon_turns || [];
+      if (!CONFIG.autoSummon) return null;
       for (let pos = turns.length - 1; pos >= 0; pos -= 1) {
         if (Number(turns[pos]) === 0) return { summonPos: pos, cooldown: 0 };
       }
@@ -2188,13 +2488,18 @@
       return cooldownOf(before) === 0 && cooldownOf(after) > 0;
     };
 
-    const pauseAt = async (index, message) => {
-      control.paused = { index, message };
+    const pauseAt = async (index, message, { waiting = false } = {}) => {
+      control.paused = { index, message, waiting };
       control.pointer = index;
       self.status = 'paused';
-      logLine(`✗ L${index + 1}: ${message}`);
-      overlay.status(`✗ L${index + 1}: ${message}\nsửa script rồi bấm Resume`, true);
-      overlay.selectLine(index);
+      if (waiting) {
+        logLine(message);
+        overlay.status(`${message}\nLoad script khác nếu cần, rồi bấm Resume / Từ đầu`);
+      } else {
+        logLine(`✗ L${index + 1}: ${message}`);
+        overlay.status(`✗ L${index + 1}: ${message}\nsửa script rồi bấm Resume`, true);
+        overlay.selectLine(index);
+      }
       const how = await new Promise((resolve) => {
         control.waiter = resolve;
         // The battle may end or reload while paused: let go, or the main loop
@@ -2213,6 +2518,9 @@
       return how;
     };
 
+    // Set by hold() under Lỗi → Auto: scriptLoop returns null, the run goes to Auto.
+    let errorToAuto = false;
+
     // 'auto' when the script hands over (`end auto`).
     const scriptLoop = async () => {
       // A Stop that landed after the last run finished is stale.
@@ -2223,10 +2531,16 @@
       // re-reads state (it may have been played by hand). A failed read pauses
       // again: a throw would spend the error budget and pop an error dialog per
       // re-entry.
-      const hold = async (index, message) => {
+      const hold = async (index, message, opts) => {
+        if (control.errorAuto && !opts?.waiting) {
+          logLine(`✗ L${index + 1}: ${message} -> lỗi → auto`);
+          overlay.status('lỗi → auto: auto đánh nốt trận này');
+          errorToAuto = true;
+          return false;
+        }
         let reason = message;
         for (;;) {
-          const how = await pauseAt(index, reason);
+          const how = await pauseAt(index, reason, opts);
           if (how === 'stale') { result.aborted = 'scene-reloaded'; return false; }
           if (how === 'stop') { result.stopped = true; return false; }
           try {
@@ -2268,6 +2582,22 @@
       // re-entry skips it: a reserve may hold a slot by then.
       const newBattle = control.battleId !== battleId;
       control.battleId = battleId;
+      // A bare `end` leaves the pointer on itself (a reload stops there again).
+      if (newBattle && control.handBack != null) {
+        control.handBack = null;
+        control.pointer = 0;
+        overlay.refresh();
+      }
+      const attended = !hostRunning() && !window.khRaid?.state?.running;
+      // Per scene instance: a reload re-entry waits again, a stall re-arm on
+      // the same scene doesn't.
+      const holdKey = `${battleId}:${startedOn}`;
+      if (!control.autoStart && attended && control.heldFor !== holdKey) {
+        control.heldFor = holdKey;
+        if (!await hold(control.pointer, 'auto start tắt: chờ bấm Resume / Từ đầu', { waiting: true })) {
+          return null;
+        }
+      }
       if (newBattle || !scriptStarted()) {
         const wrong = partyMismatch(liveState);
         if (wrong.length) {
@@ -2324,6 +2654,16 @@
           continue;
         }
         if (cmd.kind === 'end' && cmd.then === 'auto') { logLine(`${line} end -> auto`); return 'auto'; }
+        // Ends like Stop ('stopped': the hoster waits for a hand-played battle),
+        // but Lỗi → Auto doesn't apply.
+        if (cmd.kind === 'end' && cmd.then === 'hand') {
+          control.handBack = battleId;
+          result.stopped = true;
+          result.handBack = true;
+          logLine(`${line} end -> đánh tay`);
+          overlay.status('end: script xong, đánh tay nốt trận này');
+          return null;
+        }
         const repeat = cmd.kind === 'end';
         if (repeat) cmd = { kind: 'attack', burst: null };
         overlay.status(`▶ ${line}: ${step.raw}`);
@@ -2348,7 +2688,7 @@
               continue;
             }
             const caster = { isJob: Boolean(check.member.is_job), id: check.member.id, pos: cmd.pos };
-            const enemyTarget = typeof world?.getTarget === 'function' ? world.getTarget() : -1;
+            const enemyTarget = enemyTargetFor(liveState);
             phase = 'send';
             sentFrom = liveState;
             const response = await api.postAbilityJson(
@@ -2433,7 +2773,7 @@
                 + ` (HP team ${pct(before)} -> ${pct(after)}, còn ${cureCount(mergeStatus(liveState, body), item.name)})`);
             }
           } else {
-            const target = typeof world?.getTarget === 'function' ? world.getTarget() : -1;
+            const target = enemyTargetFor(liveState);
             const burst = cmd.burst ?? (CONFIG.forceBurst || (
               typeof world?.battleUI?.isFlgUseSpecialAttack === 'function'
                 ? world.battleUI.isFlgUseSpecialAttack() : false));
@@ -2443,7 +2783,7 @@
               line: step.index + 1, target, burstEnabled: burst,
               turn: body?.turn ?? null, scenarioCommands: commandsOf(body)
             });
-            logLine(`${line} attack${burst ? ' (burst on)' : ''}${dmgText(body)}`);
+            logLine(`${line} attack${burst ? ' (burst on)' : ''}${targetText(target)}${dmgText(body)}`);
           }
         } catch (error) {
           const sent = phase === 'send';
@@ -2513,9 +2853,23 @@
       if (control.handedOff === battleId) {
         logLine('trận này đã fallback auto, auto đánh tiếp');
         handoff = 'auto';
+      } else if (control.handBack === battleId) {
+        logLine('trận này đã end, để đánh tay');
+        overlay.status('end: script xong, đánh tay nốt trận này');
+        result.stopped = true;
+        result.handBack = true;
       } else {
         control.active = true;
-        try { handoff = await scriptLoop(); } finally { control.active = false; overlay.refresh(); }
+        overlay.refresh();
+        errorToAuto = false;
+        try {
+          handoff = await scriptLoop();
+        } catch (error) {
+          if (!control.errorAuto || stale()) throw error;
+          logLine(`script lỗi: ${errorText(error)} -> lỗi → auto`);
+          errorToAuto = true;
+        } finally { control.active = false; overlay.refresh(); }
+        if (errorToAuto) handoff = 'auto';
         pendingState = null;
       }
       if (handoff === 'auto') control.handedOff = battleId;
@@ -2615,7 +2969,7 @@
         const caster = {
           isJob: Boolean(choice.member.is_job), id: choice.member.id, pos: choice.position
         };
-        const enemyTarget = typeof world?.getTarget === 'function' ? world.getTarget() : -1;
+        const enemyTarget = enemyTargetFor(liveState);
         try {
           const response = await api.postAbilityJson(
             questType, caster, choice.slot, enemyTarget, choice.target);
@@ -2678,7 +3032,7 @@
 
       try {
         if (stale()) { result.aborted = 'scene-reloaded'; break; }
-        const target = typeof world?.getTarget === 'function' ? world.getTarget() : -1;
+        const target = enemyTargetFor(liveState);
         const burstEnabled = CONFIG.forceBurst || (
           typeof world?.battleUI?.isFlgUseSpecialAttack === 'function'
             ? world.battleUI.isFlgUseSpecialAttack() : false);
@@ -2687,7 +3041,7 @@
         cycleResult.attack =
           { target, burstEnabled, turn: body?.turn ?? null, scenarioCommands: commands };
         result.attacks.push(cycleResult.attack);
-        logLine(`attack${burstEnabled ? ' (burst on)' : ''}${dmgText(body)}`);
+        logLine(`attack${burstEnabled ? ' (burst on)' : ''}${targetText(target)}${dmgText(body)}`);
         if (commands.includes('win')) {
           const outcome = await settleWin();
           if (outcome.done) { result.won = true; break; }
@@ -2749,10 +3103,11 @@
     if (result.aborted && control.gen !== startedGen) result.aborted = 'restart';
     logLine(result.won ? '=== WIN ==='
       : result.defeated ? '=== DEFEAT ==='
-        : result.stopped ? '=== stopped ==='
-          : result.aborted ? `=== aborted: ${result.aborted} ===`
-            : result.failed ? `=== ERROR: ${result.failureReason} ===`
-              : `=== stopped: ${result.stalled || (result.turnGuard ? 'turn-guard' : 'cycle cap')} ===`);
+        : result.handBack ? '=== end: đánh tay ==='
+          : result.stopped ? '=== stopped ==='
+            : result.aborted ? `=== aborted: ${result.aborted} ===`
+              : result.failed ? `=== ERROR: ${result.failureReason} ===`
+                : `=== stopped: ${result.stalled || (result.turnGuard ? 'turn-guard' : 'cycle cap')} ===`);
 
     if (result.aborted || result.stopped) {
       console.info('[Kamihime] aborted:', result.aborted || 'stopped', result);
@@ -3048,7 +3403,9 @@
       const name = `${(rec.header?.enemies || []).join(' + ') || 'battle'} ${stamp}`;
       const lines = rec.lines.slice();
       while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+      // Same opening line as an exported file.
       const text = [
+        'fallback auto',
         `# ${name} (${{ win: 'thắng', left: 'rời trận' }[reason] || 'dừng tay'})`,
         ...(rec.header?.team?.length ? [`# party: ${rec.header.team.join(', ')}`] : []),
         ...(rec.header?.ids?.length ? [`party ${rec.header.ids.join(' ')}`] : []),
@@ -3100,6 +3457,8 @@
     const LOOP_CONFIG = {
       // One screen action per tick, like elem.py.
       tickMs: 700,
+      // Tick while a timed wait (outcome, retryDelayMs) runs out; no presses.
+      pollMs: 100,
       // A widget pressed while its popup animates in swallows the touch.
       stepDelayMs: 900,
       // Result screens return the same node every tick until done animating.
@@ -3136,6 +3495,10 @@
       // On the result route with no Retry drawn this long: navigate where Retry
       // goes.
       resultFallbackMs: 5000,
+      // More resultFallbackMs rounds than this on the result route, no Retry and
+      // no run started: reload the game. Recorded: a 500 on /result left the
+      // client on the main chapter screen under a stale q_003 fragment.
+      maxRetryWaits: 10,
       // Nothing to press this long off battle: navigate back to the setup
       // screen.
       stallMs: 30000,
@@ -3149,7 +3512,17 @@
       reloadWindowMs: 15 * 60000,
       // After a reload, how long the re-entered battle has to show up before the
       // loop takes the setup screen instead.
-      reenterWaitMs: 20000
+      reenterWaitMs: 20000,
+      // Event raids (ra_002): when the quest's required item (Mirror Barrier
+      // Talisman etc.) can't pay the next run, go to the next lower difficulty
+      // of the same event that can.
+      itemFallback: true,
+      // Up to itemReturnTo once the item reaches this (0 = stay down). Set
+      // from the panel.
+      itemReturnAt: 0,
+      // A quest's `difficulty` ('ragnarok', 'ragnarok+'), or 'start' = the one
+      // the loop started on.
+      itemReturnTo: 'ragnarok'
     };
 
     // Same keys as the standalone, so Runs and an interrupted run carry over.
@@ -3157,12 +3530,25 @@
     const RUN_KEY = 'khQuestLoop.running';
     const MAX_RUNS_KEY = 'khQuestLoop.maxRuns';
     const FAST_KEY = 'khQuestLoop.fast';
+    const NO_SUMMON_KEY = 'khQuestLoop.noSummon';
+    const FALLBACK_KEY = 'khQuestLoop.itemFallback';
+    const RETURN_AT_KEY = 'khQuestLoop.itemReturnAt';
+    const RETURN_TO_KEY = 'khQuestLoop.itemReturnTo';
+    LOOP_CONFIG.itemReturnTo = store.get(RETURN_TO_KEY) || LOOP_CONFIG.itemReturnTo;
+    // Starting difficulty's quest_id, kept for a resume.
+    const HOME_KEY = 'khQuestLoop.home';
+    LOOP_CONFIG.itemFallback = store.get(FALLBACK_KEY) !== '0';
+    LOOP_CONFIG.itemReturnAt = (() => {
+      const saved = Number(store.get(RETURN_AT_KEY));
+      return Number.isInteger(saved) && saved > 0 ? saved : 0;
+    })();
 
     const loopState = {
       running: false, abort: false, phase: 'idle', busy: false,
       runs: 0, wins: 0, defeats: 0, defeatStreak: 0, refillsLeft: 0,
       stopReason: null, ap: '--',
       fast: store.get(FAST_KEY) === '1',
+      noSummon: store.get(NO_SUMMON_KEY) === '1',
       maxRunsSetting: (() => {
         const saved = Number(store.get(MAX_RUNS_KEY));
         return Number.isInteger(saved) && saved > 0 ? saved : 0;
@@ -3528,6 +3914,122 @@
       return null;
     }
 
+    // Event raid difficulties. /a_quests {type: 'event', event_id} lists the
+    // event's quests (recorded 2333: Ragnarok+ 6 Talismans, Ragnarok 3, Expert
+    // free); required_item carries possession_amount. event_id is the start
+    // response's option_id. The q_002 params are the ones ra_002 builds
+    // (_navigate002ToQ002).
+    let homeQuestId = null;
+    let ladderCache = null;   // { eventId, at, quests }
+
+    const itemOf = (q) => (Array.isArray(q?.required_item) ? q.required_item : [])
+      .find((it) => it?.amount != null) || null;
+    const affords = (q) => (Array.isArray(q?.required_item) ? q.required_item : [])
+      .every((it) => it?.amount == null || it.possession_amount == null
+        || it.possession_amount >= it.amount);
+    const difficultyName = (q) => q?.difficulty || q?.quest_id;
+
+    async function eventRaidLadder(eventId) {
+      if (ladderCache?.eventId === eventId && Date.now() - ladderCache.at < 10000) return ladderCache.quests;
+      const res = unwrap(await kh.createInstance('apiABattles')._http.get({
+        url: '/a_quests', json: { type: 'event', event_id: eventId }
+      }));
+      // Hardest first.
+      const quests = (res?.data || [])
+        .filter((q) => q?.type === 'event_raid' && q.is_opened !== false)
+        .sort((a, b) => (b.limit_info?.rank ?? 0) - (a.limit_info?.rank ?? 0)
+          || (b.quest_ap ?? 0) - (a.quest_ap ?? 0));
+      ladderCache = { eventId, at: Date.now(), quests };
+      return quests;
+    }
+
+    const setupParamsFor = (q, eventId) => {
+      const ep = (q.episodes || [])[0] || {};
+      return {
+        target: 'quest',
+        event_id: eventId,
+        quest_id: q.quest_id,
+        owner_account_id: q.owner_account_id,
+        quest_type: q.type,
+        episode_num: ep.num ?? 1,
+        recommended_element_type: ep.recommended_element_type
+      };
+    };
+
+    // Before Retry / Go to Quest. A string = went to another difficulty's setup.
+    async function switchDifficulty(params) {
+      if (!LOOP_CONFIG.itemFallback) return null;
+      const questId = params?.quest_id ?? lastStart.questId;
+      const type = params?.quest_type ?? lastStart.questType;
+      if (questId == null || type !== 'event_raid') return null;
+      const eventId = params?.event_id
+        ?? (String(lastStart.questId) === String(questId) ? lastStart.body?.option_id : null);
+      if (eventId == null) return null;
+      let quests;
+      try { quests = await eventRaidLadder(eventId); } catch (err) {
+        loopLog(`  event quest list failed: ${String(err).slice(0, 100)}`, 'err');
+        return null;
+      }
+      const at = quests.findIndex((q) => String(q.quest_id) === String(questId));
+      if (at < 0) return null;
+      if (homeQuestId == null || !quests.some((q) => String(q.quest_id) === String(homeQuestId))) {
+        homeQuestId = questId;
+        store.set(HOME_KEY, String(homeQuestId));
+      }
+      // Recorded: started on Expert (no item) with 'start' as the target, the
+      // loop had nothing to climb to. Hence a named target.
+      const named = LOOP_CONFIG.itemReturnTo !== 'start'
+        ? quests.findIndex((q) => q.difficulty === LOOP_CONFIG.itemReturnTo) : -1;
+      const homeAt = named >= 0 ? named
+        : quests.findIndex((q) => String(q.quest_id) === String(homeQuestId));
+      const home = quests[homeAt];
+      const current = quests[at];
+      let want = current;
+      const homeItem = itemOf(home);
+      if (at > homeAt && LOOP_CONFIG.itemReturnAt > 0 && homeItem && affords(home)
+          && homeItem.possession_amount >= LOOP_CONFIG.itemReturnAt) {
+        want = home;
+      } else if (!affords(current)) {
+        want = quests.slice(at + 1).find(affords) || null;
+        if (!want) {
+          const it = itemOf(current);
+          halt(`out of ${it?.name || 'item'} (${it?.possession_amount ?? '?'}/${it?.amount ?? '?'}), no lower difficulty`);
+          return null;
+        }
+      }
+      if (want === current) return null;
+      const it = itemOf(current) || homeItem;
+      const next = setupParamsFor(want, eventId);
+      setupParams = next;
+      ladderCache = null;
+      loopLog(`  ${it?.name || 'item'} ${it?.possession_amount ?? '?'}: ${difficultyName(current)} -> ${difficultyName(want)}`);
+      navigateToSetup(next);
+      return `difficulty -> ${difficultyName(want)}`;
+    }
+
+    // The way back when nothing recorded it. Recorded: on event raids
+    // setupParams stayed null all run, so an error that dropped the client on
+    // the chapter screen left the loop with nowhere to go. Event raids are
+    // rebuilt from the event's quest list, as switchDifficulty does.
+    async function recoverSetupParams() {
+      if (setupParams?.quest_id != null) return setupParams;
+      const saved = readJson(BATTLE_KEY) || {};
+      const questId = lastStart.questId ?? saved.questId;
+      const known = [setupParamsFromScene(), readJson(SETUP_KEY)].find((p) => p?.quest_id != null
+        && (questId == null || String(p.quest_id) === String(questId)));
+      if (known) return known;
+      const type = lastStart.questType ?? saved.questType;
+      const eventId = lastStart.body?.option_id ?? saved.optionId;
+      if (questId == null || type !== 'event_raid' || eventId == null) return null;
+      try {
+        const q = (await eventRaidLadder(eventId)).find((x) => String(x.quest_id) === String(questId));
+        return q ? setupParamsFor(q, eventId) : null;
+      } catch (err) {
+        loopLog(`  event quest list failed: ${String(err).slice(0, 100)}`, 'err');
+        return null;
+      }
+    }
+
     // Lone blue_btn in a popup_base ("Item used", MVP/result): safe to press.
     // elem.py's OK.png.
     const pressAckPopup = () => {
@@ -3564,16 +4066,33 @@
     // battle menu.
     // Keyed on the node: a new result screen builds a new one.
     let retryWatch = null;   // { node, seenAt, pressedAt }
+    // Next sleep is pollMs, not tickMs: set by waits that end on their own
+    // clock (outcome, retryDelayMs), so the step lands when they do.
+    let quickPoll = false;
+
+    // Also called while the outcome is awaited: retryDelayMs counts from
+    // Retry's first sight, not from the outcome (2.9 s per run, 2026-12-05).
+    const noteRetry = () => {
+      const w = findVisibleWidget('btn_retry');
+      if (!w || !enabled(w)) return null;
+      if (retryWatch?.node !== w) retryWatch = { node: w, seenAt: Date.now(), pressedAt: 0 };
+      return w;
+    };
 
     // 'wait' while the screen settles or a press is still navigating.
     const pressRetry = async () => {
-      const w = findVisibleWidget('btn_retry');
-      if (!w || !enabled(w)) return null;
+      const w = noteRetry();
+      if (!w) return null;
       const now = Date.now();
-      if (retryWatch?.node !== w) retryWatch = { node: w, seenAt: now, pressedAt: 0 };
-      if (now - Math.max(retryWatch.seenAt, lastActionAt) < LOOP_CONFIG.retryDelayMs) return 'wait';
+      if (now - Math.max(retryWatch.seenAt, lastActionAt) < LOOP_CONFIG.retryDelayMs) {
+        quickPoll = true;
+        return 'wait';
+      }
       if (now - retryWatch.pressedAt < LOOP_CONFIG.retryRepressMs) return 'wait';
       if (!underCap(w)) return null;
+      const moved = await switchDifficulty(setupParams || setupParamsFromScene());
+      if (moved) { retryWatch.pressedAt = now; return moved; }
+      if (loopState.abort) return null;
       const short = await topUpAp(setupParamsFromScene() || setupParams);
       if (short) { halt(`out of AP (${short})`); return null; }
       if (!pressCapped(w)) return null;
@@ -3582,17 +4101,32 @@
     };
 
     // Result route, Retry not drawn: its reveal crawls without focus.
+    // retryWaits: fallback rounds since the last Retry / setup screen / battle.
     let resultSince = 0;
-    const retryByRoute = () => {
+    let retryWaits = 0;
+    const retryByRoute = async () => {
       if (!onResultRoute()) { resultSince = 0; return null; }
       const now = Date.now();
       if (!resultSince) resultSince = now;
       if (now - Math.max(resultSince, lastActionAt) < LOOP_CONFIG.resultFallbackMs) return 'wait';
-      const params = setupParams || setupParamsFromScene();
-      if (!params) return null;
-      navigateToSetup(params);
       resultSince = now;
-      return 'no Retry drawn: navigate to setup';
+      retryWaits += 1;
+      if (retryWaits > LOOP_CONFIG.maxRetryWaits) {
+        // Kept for the resume: a reload loses lastStart.
+        const keep = await recoverSetupParams();
+        if (keep) writeJson(SETUP_KEY, keep);
+        reloadGame(`waited for Retry ${retryWaits} times`);
+        retryWaits = 0;
+        return 'wait';
+      }
+      const params = await recoverSetupParams();
+      if (!params) {
+        loopLog(`  waiting for Retry (${retryWaits}/${LOOP_CONFIG.maxRetryWaits}), no recorded quest to go back to`, 'err');
+        return 'wait';
+      }
+      setupParams = params;
+      navigateToSetup(params);
+      return `no Retry drawn (${retryWaits}/${LOOP_CONFIG.maxRetryWaits}): navigate to setup`;
     };
 
     const onSetupScreen = () =>
@@ -3621,6 +4155,8 @@
       if (party) {
         const go = findVisibleWidget('btn_blue', party);
         if (!go || !underCap(go)) return null;
+        const moved = await switchDifficulty(setupParamsFromScene() || setupParams);
+        if (moved || loopState.abort) return moved;
         const short = await topUpAp(setupParamsFromScene() || setupParams);
         if (short) { halt(`out of AP (${short})`); return null; }
         return pressCapped(go) ? 'party_change/btn_blue (Go to Quest)' : null;
@@ -3648,6 +4184,7 @@
     let lastBattleEndAt = 0;
     let lastActionAt = 0;
     let stallLogged = false;
+    let setupSceneLogged = false;
 
     function noteQuestStart() {
       if (lastStart.seq === lastStart.seen) return;
@@ -3666,6 +4203,15 @@
         setupParams = setupParamsFromScene();
       }
       rememberBattle(lastStart.body?.next_info?.id, null);
+      if (!setupParams) {
+        const questId = lastStart.questId;
+        recoverSetupParams().then((p) => {
+          if (!p || setupParams || !loopState.running || String(p.quest_id) !== String(questId)) return;
+          setupParams = p;
+          writeJson(SETUP_KEY, p);
+          loopLog(`  way back rebuilt for quest ${questId}`);
+        }, () => {});
+      }
       loopLog(`run ${loopState.runs}: quest ${lastStart.questId} -> battle ${lastStart.body?.next_info?.id ?? '?'}`);
       renderStats();
     }
@@ -3701,6 +4247,22 @@
       }
     };
 
+    // No summon: Auto calls no eidolon while the loop runs; put back on stop
+    // like Fast.
+    let autoSummonSaved = null;   // { cfg, value }
+    const setNoSummon = (on) => {
+      const cfg = self.config;
+      if (on && cfg && !autoSummonSaved) {
+        autoSummonSaved = { cfg, value: cfg.autoSummon };
+        cfg.autoSummon = false;
+        loopLog('  eidolons: not used');
+      } else if (!on && autoSummonSaved) {
+        autoSummonSaved.cfg.autoSummon = autoSummonSaved.value;
+        autoSummonSaved = null;
+        loopLog('  eidolons: restored');
+      }
+    };
+
     // The main loop fights and walks out; this records the outcome and presses
     // next/OK if the scene outstays exitGraceMs.
     function battleStep(battleId) {
@@ -3710,6 +4272,7 @@
         if (!counted.has(String(battleId))) rememberBattle(battleId, runningScene()?.getQuestType?.());
         setPhase(`battle ${battleId}`, true);
         setFastAbility(loopState.fast);
+        setNoSummon(loopState.noSummon);
       }
       const outcome = recordOutcome(battleId);
       if (!outcome) {
@@ -3741,12 +4304,13 @@
 
     // At most one press per tick.
     async function tick() {
+      quickPoll = false;
       try { watchQuestStarts(); } catch (_) { /* not ready on this screen */ }
       try { watchRouter(); } catch (_) { /* not ready on this screen */ }
       noteQuestStart();
 
       const battleId = screenBattleId();
-      if (battleId != null) return battleStep(battleId);
+      if (battleId != null) { retryWaits = 0; return battleStep(battleId); }
       if (battleSeen) {
         // Just left a battle: open the reward window.
         battleSeen = null;
@@ -3770,6 +4334,8 @@
       // run.
       if (lastBattleId != null
           && Date.now() - lastBattleEndAt < LOOP_CONFIG.outcomeWaitMs) {
+        noteRetry();
+        quickPoll = true;
         setPhase(`waiting for battle ${lastBattleId}'s outcome`, true);
         return null;
       }
@@ -3780,7 +4346,13 @@
       if (confirmed) return confirmed;
 
       if (onSetupScreen()) {
-        setupParams = setupParamsFromScene() || setupParams;
+        retryWaits = 0;
+        const fromScene = setupParamsFromScene();
+        if (!fromScene && !setupSceneLogged) {
+          setupSceneLogged = true;
+          loopLog(`  setup screen without routerParams (${String(location.hash).slice(0, 60)}), way back: ${setupParams?.quest_id ?? 'none'}`, 'err');
+        }
+        setupParams = fromScene || setupParams;
         setPhase('setup: supporter / party', true);
         return setupStep();
       }
@@ -3788,8 +4360,8 @@
       const retry = await pressRetry();
       // Popups only meanwhile: the result screen's own buttons are left alone.
       if (retry === 'wait') { setPhase('result: waiting to retry', true); return pressAdvanceCapped(false); }
-      if (retry) { setPhase('result: retry', true); return retry; }
-      const routed = retryByRoute();
+      if (retry) { retryWaits = 0; setPhase('result: retry', true); return retry; }
+      const routed = await retryByRoute();
       if (routed === 'wait') { setPhase('result: waiting for Retry', true); return pressAdvanceCapped(false); }
       if (routed) { setPhase('result: retry', true); return routed; }
 
@@ -3798,10 +4370,12 @@
 
     // Go to the setup screen if its params were recorded; else log the screen
     // once.
-    function onStall() {
-      if (setupParams) {
+    async function onStall() {
+      const params = await recoverSetupParams();
+      if (params) {
+        setupParams = params;
         loopLog(`  nothing to press for ${Math.round(LOOP_CONFIG.stallMs / 1000)}s - back to the quest's setup screen`);
-        try { navigateToSetup(setupParams); } catch (err) {
+        try { navigateToSetup(params); } catch (err) {
           loopLog(`  setup navigation failed: ${String(err).slice(0, 120)}`, 'err');
         }
         return;
@@ -3830,10 +4404,12 @@
         } else if (screenBattleId() != null) {
           lastActionAt = Date.now();
         } else if (Date.now() - lastActionAt > LOOP_CONFIG.stallMs) {
-          onStall();
+          try { await onStall(); } catch (err) {
+            loopLog(`  stall recovery failed: ${String(err).slice(0, 120)}`, 'err');
+          }
           lastActionAt = Date.now();
         }
-        await sleep(LOOP_CONFIG.tickMs);
+        await sleep(quickPoll && !did ? LOOP_CONFIG.pollMs : LOOP_CONFIG.tickMs);
       }
     }
 
@@ -3996,9 +4572,11 @@
         if (String(screenBattleId()) === String(saved.battleId)) return;
         await sleep(500);
       }
-      if (loopState.abort || !setupParams) return;
+      const back = loopState.abort ? null : await recoverSetupParams();
+      if (!back) return;
+      setupParams = back;
       loopLog(`  battle ${saved.battleId} didn't come up - via the setup screen`, 'err');
-      navigateToSetup(setupParams);
+      navigateToSetup(back);
     }
 
     function halt(reason) {
@@ -4008,6 +4586,7 @@
       store.del(RUN_KEY);
       store.del(BATTLE_KEY);
       store.del(SETUP_KEY);
+      store.del(HOME_KEY);
       loopLog(`stopping: ${reason}`, 'err');
     }
 
@@ -4037,6 +4616,10 @@
       renderStats();
       setupParams = onSetupScreen() ? setupParamsFromScene() : null;
       if (resume && !setupParams) setupParams = readJson(SETUP_KEY);
+      homeQuestId = resume ? store.get(HOME_KEY) : null;
+      ladderCache = null;
+      retryWaits = 0;
+      setupSceneLogged = false;
       const target = LOOP_CONFIG.maxRuns > 0 ? `${LOOP_CONFIG.maxRuns} run(s)` : 'until Stop';
       loopLog(`loop started (${target})`);
       try {
@@ -4048,6 +4631,7 @@
         await runLoop();
       } finally {
         setFastAbility(false);
+        setNoSummon(false);
         loopState.running = false;
         setPhase(loopState.stopReason ? `stopped: ${loopState.stopReason}` : 'idle');
         loopLog(`stopped after ${loopState.runs} run(s): ${loopState.wins} won, ${loopState.defeats} lost`);
@@ -4098,6 +4682,39 @@
           renderStats();
         }
       });
+      // Both read at every check, so editable mid-run.
+      els.fallback = el('input', 'margin:0;');
+      els.fallback.type = 'checkbox';
+      els.fallback.checked = LOOP_CONFIG.itemFallback;
+      els.fallback.title = 'Event raid: out of the required item, go down a difficulty';
+      els.fallback.addEventListener('change', () => {
+        LOOP_CONFIG.itemFallback = els.fallback.checked;
+        store.set(FALLBACK_KEY, LOOP_CONFIG.itemFallback ? '1' : '0');
+      });
+      els.returnAt = el('input', `${FIELD}width:56px;`);
+      els.returnAt.type = 'number';
+      els.returnAt.min = '0';
+      els.returnAt.step = '1';
+      els.returnAt.title = 'Back to the starting difficulty once the item reaches this, 0 = stay down';
+      els.returnAt.value = String(LOOP_CONFIG.itemReturnAt);
+      els.returnAt.addEventListener('change', () => {
+        const n = Math.floor(Number(els.returnAt.value));
+        LOOP_CONFIG.itemReturnAt = Number.isFinite(n) && n > 0 ? n : 0;
+        els.returnAt.value = String(LOOP_CONFIG.itemReturnAt);
+        store.set(RETURN_AT_KEY, String(LOOP_CONFIG.itemReturnAt));
+      });
+      els.returnTo = el('select', FIELD);
+      for (const [v, text] of [['ragnarok', 'Ragnarok'], ['ragnarok+', 'Ragnarok+'], ['start', 'start diff']]) {
+        const o = el('option', '', text);
+        o.value = v;
+        els.returnTo.append(o);
+      }
+      els.returnTo.title = 'Difficulty to go back up to';
+      els.returnTo.value = LOOP_CONFIG.itemReturnTo;
+      els.returnTo.addEventListener('change', () => {
+        LOOP_CONFIG.itemReturnTo = els.returnTo.value;
+        store.set(RETURN_TO_KEY, LOOP_CONFIG.itemReturnTo);
+      });
       els.fast = el('button', BUTTON, 'Fast');
       els.fast.title = 'No delay between abilities (0 s) while the loop runs';
       // abilityDelayMs is read at every wait, so a mid-run toggle applies at once.
@@ -4105,6 +4722,15 @@
         loopState.fast = !loopState.fast;
         store.set(FAST_KEY, loopState.fast ? '1' : '0');
         if (loopState.running) setFastAbility(loopState.fast);
+        paint();
+      };
+      els.noSummon = el('button', BUTTON, 'No summon');
+      els.noSummon.title = "Auto calls no eidolon while the loop runs, as the game's own auto";
+      // readySummon reads CONFIG every turn, so a mid-run toggle applies at once.
+      els.noSummon.onclick = () => {
+        loopState.noSummon = !loopState.noSummon;
+        store.set(NO_SUMMON_KEY, loopState.noSummon ? '1' : '0');
+        if (loopState.running) setNoSummon(loopState.noSummon);
         paint();
       };
       els.go = el('button', BUTTON);
@@ -4122,10 +4748,14 @@
         + 'border-bottom:1px solid #444;');
       const top = el('div', 'display:flex;gap:5px;align-items:center;');
       top.append(el('span', label, 'AP'), els.ap, el('span', label, 'Runs'), els.runs,
-        el('span', 'flex:1;'), el('span', label, 'runs to do'), els.max, els.fast, els.go);
+        el('span', 'flex:1;'), el('span', label, 'runs to do'), els.max, els.fast, els.noSummon, els.go);
       const bottom = el('div', 'display:flex;gap:5px;align-items:center;');
       bottom.append(els.phase, els.copy);
-      head.append(top, bottom, el('div', 'color:#777;',
+      // div, not label: a label's click would toggle the checkbox from the select.
+      const items = el('div', 'display:flex;gap:5px;align-items:center;flex-wrap:wrap;');
+      items.append(els.fallback, el('span', label, 'Out of item: lower diff; back to'),
+        els.returnTo, el('span', label, 'at'), els.returnAt);
+      head.append(top, items, bottom, el('div', 'color:#777;',
         'Auto only: Start switches to Auto; Script, Off and REC wait for Stop. 0 runs = until Stop.'));
       box.replaceChildren(head, els.log);
       els.dot = tabDot;
@@ -4140,6 +4770,7 @@
       els.go.style.background = loopState.running ? '#a33' : '#444';
       els.go.disabled = disabled;
       els.fast.style.background = loopState.fast ? '#2a6' : '#444';
+      els.noSummon.style.background = loopState.noSummon ? '#2a6' : '#444';
       els.dot.style.background = !loopState.running ? '#555'
         : loopState.busy ? '#c84' : '#2a6';
       els.phase.textContent = loopState.phase;
@@ -4228,7 +4859,9 @@
     loopHooks.mount = mountUI;
     loopHooks.running = () => loopState.running;
     overlay.mountLoop();
-    return { ...api, init };
+    // Not a spread: it froze the setupParams getter's startup null.
+    api.init = init;
+    return api;
   })();
 
   // Console: khAbility.exit() / buttons() / party() / map(), record.start() / .stop() /

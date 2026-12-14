@@ -40,7 +40,7 @@ tempCodeRunnerFile.py
 .agents/
 
 # Sample / template battle scripts and old copies
-userscripts/*.txt
+userscripts/script/
 
 # token_ttl.py state (live session token) and its log
 .token-ttl*
@@ -56,6 +56,7 @@ data/
 README.md
 docs/ANDROID.md
 docs/ROULETTE.md
+docs/API_CAPTURES.md
 # local-only userscripts: hoster and mobile ports
 userscripts/kamihime_host.user.js
 userscripts/kamihime_panel.user.js
@@ -65,3 +66,10 @@ userscripts/kh_touch_bridge.user.js
 
 # Device screenshots (may show account names)
 test_img/
+
+# Local notes, backups, and bridge/test userscripts
+answer.txt
+loop_delays.md
+userscripts/kamihime-backup-*.json
+userscripts/kamihime_bridge.user.js
+userscripts/new_idea.ios.user.js
