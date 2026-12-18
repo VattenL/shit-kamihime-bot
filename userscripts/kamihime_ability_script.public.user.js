@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kamihime Ability Script (no loop)
 // @namespace    local.kamihime.tools
-// @version      2.0.1
+// @version      2.0.4
 // @description  Auto (color priority), Script (line by line from a panel), or Off. REC turns a hand-played battle into a script.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
 // @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
@@ -10,7 +10,7 @@
 // @sandbox      raw
 // ==/UserScript==
 
-// Built from kamihime_ability_script.user.js 2.0.1 by
+// Built from kamihime_ability_script.user.js 2.0.4 by
 // tools/build_ability_public.py, with the quest-repeat tab left out.
 // Edit the source and rebuild; changes made here are overwritten.
 
@@ -354,6 +354,7 @@
   const TARGET_MODES = ['game', 'small', 'big'];
   CONFIG.targetMode = TARGET_MODES.includes(store.get('khAbility.targetMode'))
     ? store.get('khAbility.targetMode') : 'game';
+  CONFIG.forceBurst = store.get('khAbility.forceBurst') !== '0';
 
   // Script format, one action per line, 1-based:
   //   P2 S1         ability: character 2, slot 1
@@ -479,6 +480,30 @@
     if (css) node.style.cssText = css;
     if (text != null) node.textContent = text;
     return node;
+  };
+  const logFollow = new WeakMap();
+  const atLogBottom = (node) => node.scrollHeight - node.clientHeight - node.scrollTop <= 8;
+  // Preserve scroll position when the user scrolled up; keep following when at bottom
+  // or while the tab/panel is hidden (clientHeight === 0).
+  const setLogText = (node, text) => {
+    if (!logFollow.has(node)) {
+      logFollow.set(node, true);
+      node.addEventListener('scroll', () => {
+        if (node.clientHeight > 0) logFollow.set(node, atLogBottom(node));
+      });
+    }
+    const follow = node.clientHeight > 0 ? atLogBottom(node) : logFollow.get(node);
+    logFollow.set(node, follow);
+    const prevTop = node.scrollTop;
+    node.textContent = text;
+    if (follow) {
+      node.scrollTop = node.scrollHeight;
+      if (!node.isConnected) {
+        queueMicrotask(() => { if (logFollow.get(node)) node.scrollTop = node.scrollHeight; });
+      }
+    } else {
+      node.scrollTop = prevTop;
+    }
   };
   const BUTTON = 'background:#444;color:#ddd;border:1px solid #666;border-radius:3px;'
     + 'padding:1px 7px;cursor:pointer;font:inherit;';
@@ -902,14 +927,22 @@
       const partyEl = el('pre', `${pre}border-bottom:1px solid #444;max-height:35vh;`
         + (CONFIG.overlayParty ? '' : 'display:none;'));
       const logEl = el('pre', `${pre}flex:1;min-height:60px;max-height:25vh;color:#9cf;`);
-      logEl.textContent = lines.join('\n');
+      setLogText(logEl, lines.join('\n'));
 
+      const forceBurstButton = el('button', `${BUTTON}margin-left:auto;`, 'Force burst');
+      forceBurstButton.title = 'Bật: luôn bật Burst khi đánh (kể cả game đang tắt). Tắt: theo nút Burst của game.';
+      forceBurstButton.onclick = () => {
+        CONFIG.forceBurst = !CONFIG.forceBurst;
+        store.set('khAbility.forceBurst', CONFIG.forceBurst ? '1' : '0');
+        refresh();
+      };
       body.append(bossRow, scriptBox, partyEl, logEl);
       root.append(head, body);
       document.body.appendChild(root);
       ui = {
         head, stateDot, recButton, modeButtons, scriptBox, editor, gutter, dirtyMark, lineInput, recPick,
-        statusEl, partyEl, logEl, autoStartButton, errorAutoButton, bossRow, settingsPane, targetButtons
+        statusEl, partyEl, logEl, autoStartButton, errorAutoButton, bossRow, settingsPane, targetButtons,
+        forceBurstButton
       };
       fillRecordings();
       renderGutter();
@@ -1313,6 +1346,7 @@
       renderGutter();
       ui.autoStartButton.style.background = control.autoStart ? '#2a6' : '#444';
       ui.errorAutoButton.style.background = control.errorAuto ? '#2a6' : '#444';
+      if (ui.forceBurstButton) ui.forceBurstButton.style.background = CONFIG.forceBurst ? '#2a6' : '#444';
       if (document.activeElement !== ui.lineInput) ui.lineInput.value = String(control.pointer + 1);
       ui.statusEl.textContent = status.text;
       ui.statusEl.style.color = status.error ? '#f77' : '#9f9';
@@ -1359,8 +1393,7 @@
         lines.push(text);
         if (lines.length > CONFIG.overlayLogLines) lines.shift();
         if (!ensure()) return;
-        ui.logEl.textContent = lines.join('\n');
-        ui.logEl.scrollTop = ui.logEl.scrollHeight;
+        setLogText(ui.logEl, lines.join('\n'));
       }
     };
   })();
@@ -1407,6 +1440,8 @@
     overlay.status(mode === 'off' ? 'off: đánh tay' : '');
     logLine(`mode -> ${mode}`);
   };
+  // Exposed for companion scripts (e.g. Story Runner) to toggle temporary Off.
+  self.setMode = (mode, opts) => { if (MODES.includes(mode)) setMode(mode, opts); };
 
   // Off while a story plays (temporary, not saved), the previous mode back once
   // the router leaves it.

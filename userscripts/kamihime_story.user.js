@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Kamihime Story Runner
 // @namespace    local.kamihime.tools
-// @version      1.4.2
-// @description  Through the API: skips every unread character harem episode or every locked or unfinished epic quest (unlocked element by element, story chapters, battle chapters before the epilogue fought by the ability script); limit breaks characters to a per-rarity target and levels them to their current cap.
+// @version      1.6.0
+// @description  Through the API: skips every unread character/support harem episode or every locked or unfinished epic quest (unlocked element by element, story chapters, battle chapters before the epilogue fought by the ability script); runs main quests screen-by-screen (ability script off until support pick); limit breaks characters to a per-rarity target and levels them to their current cap.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
 // @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
 // @run-at       document-idle
@@ -27,6 +27,10 @@
       // Same list the Episodes screen draws, with the player's saved filter.
       displayFilter: 'episode_chara'
     },
+    support: {
+      // Same list the Support tab draws, with the player's saved filter.
+      displayFilter: 'episode_summ'
+    },
     epic: {
       // Element types in the hoster's order. Tab N shows element N, tab 6 shows 8.
       elements: [0, 1, 2, 3, 4, 5, 8],
@@ -44,6 +48,26 @@
       battleTimeoutMs: 15 * 60000,
       // Wait for the cleared flag after the fight, claiming unverified results meanwhile.
       resultWaitMs: 90000
+    },
+    main: {
+      // 0 = own support, 1 = first friend.
+      supporterIndex: 0,
+      stepDelayMs: 700,
+      walkStepDelayMs: 700,
+      settleMs: 500,
+      repressMs: 2500,
+      setupWaitMs: 15000,
+      confirmWaitMs: 15000,
+      engageWaitMs: 30000,
+      battleTimeoutMs: 15 * 60000,
+      resultWaitMs: 30000,
+      // true = press Use on AP refill popups; false = stop when out of AP.
+      autoRefill: false,
+      // true = use AP items through the API before each episode that needs AP (hoster's refill).
+      refillAp: true,
+      // Half Elixir (7, +81 AP) only; Elixir (6) is too scarce.
+      refillItemIds: [7],
+      maxRefills: 1000
     },
     upgrade: {
       // Same list the Characters screen draws, with the player's saved filter and sort.
@@ -63,7 +87,7 @@
   };
 
   const state = window.__khStory = {
-    mode: null, // harem | epic | break | level
+    mode: null, // harem | support | epic | main | break | level
     status: 'idle', // idle | running | stopping | done | error
     progress: '', done: 0, unlocked: 0, skipped: 0, failed: 0, error: null
   };
@@ -96,6 +120,8 @@
     unwrap(await timed(api()._http.get(json ? { url, json } : { url }), url));
   const httpPost = async (url, json) =>
     unwrap(await timed(api()._http.post(json ? { url, json } : { url }), url));
+  const httpPut = async (url, json) =>
+    unwrap(await timed(api()._http.put(json ? { url, json } : { url }), url));
 
   // One story quest: start -> talk (scenario) -> [H scene] -> episode_result -> result.
   // Harem and epic differ only in the type field and the start body.
@@ -125,7 +151,7 @@
       if (kind === 'talk') {
         await httpGet(`/scenarios/${next.id}`);
         await httpGet(`/a_episode_play/${next.id}/skip`, {});
-      } else if (kind === 'harem-character') {
+      } else if (kind === 'harem-character' || kind === 'harem-summon') {
         await httpGet(`/harem_scenes/${next.id}`);
         await httpGet(`/a_episode_play/${next.id}/skip`, { tap: 1 });
       } else {
@@ -181,46 +207,44 @@
   // ----------------------------------------------------------------- harem --
 
   const HAREM = 'harem-character';
+  const SUPPORT = 'harem-summon';
 
   // Response order is the grid order (left to right, top to bottom).
-  const haremCharacters = async () => (await httpGet('/a_library/character_episodes', {
-    harem: true, page: 1, per_page: 100000, display_filter_name: CONFIG.harem.displayFilter
+  const libraryList = async (endpoint, displayFilter) => (await httpGet(endpoint, {
+    harem: true, page: 1, per_page: 100000, display_filter_name: displayFilter
   }))?.data || [];
 
-  const haremQuests = async (characterId) =>
-    (await httpGet('/a_quests', { type: HAREM, character_id: characterId }))?.data || [];
+  const episodeQuests = async (type, param) =>
+    (await httpGet('/a_quests', { type, ...param }))?.data || [];
 
   // Episodes unlock one after another ("reason":"episode"), so the list is
   // re-read after every clear.
   const nextHarem = (list) => list.find((q) => q.is_opened && !q.is_cleared && !q.is_restricted);
 
-  async function runHarem({ dryRun = false } = {}) {
-    const chars = (await haremCharacters()).filter((c) => c.unread_episode);
-    log(`${chars.length} characters with unread episodes`);
-    for (const [i, c] of chars.entries()) {
-      // Aroused / fused forms carry their own episodes.
-      const ids = [...new Set([c.character_id, c.aroused_character_id, c.fused_character_id])]
-        .filter((id) => id > 0);
-      for (const id of ids) {
+  async function runEpisodeList({ type, noun, fetchList, fetchQuests, idsFor, dryRun = false }) {
+    const items = (await fetchList()).filter((c) => c.unread_episode);
+    log(`${items.length} ${noun} with unread episodes`);
+    for (const [i, item] of items.entries()) {
+      for (const id of idsFor(item)) {
         let finished = null;
         for (;;) {
           if (stopRequested) throw stopped();
           let q;
           try {
-            q = nextHarem(await haremQuests(id));
+            q = nextHarem(await fetchQuests(id));
           } catch (e) {
             log(`#${i + 1} ${id}: episode list failed (${e.message}), skipped`, 'err');
             break;
           }
           if (!q) break;
           const who = q.harem_episode_info?.heroines?.[0]?.name || id;
-          state.progress = `${i + 1}/${chars.length} ${who}`;
+          state.progress = `${i + 1}/${items.length} ${who}`;
           render();
           if (dryRun) {
             log(`[dry] ${who}: "${q.title}"`);
             break;
           }
-          if (await playQuest(HAREM, q.quest_id, { a_party_id: null, support_a_summon_id: null }) === 'finish') {
+          if (await playQuest(type, q.quest_id, { a_party_id: null, support_a_summon_id: null }) === 'finish') {
             if (q.quest_id === finished) {
               log(`${who}: "${q.title}" stays finished but uncleared, skipped`, 'err');
               break;
@@ -236,6 +260,25 @@
     }
     return `${state.done} episodes`;
   }
+
+  const runHarem = ({ dryRun = false } = {}) => runEpisodeList({
+    type: HAREM,
+    noun: 'characters',
+    fetchList: () => libraryList('/a_library/character_episodes', CONFIG.harem.displayFilter),
+    fetchQuests: (id) => episodeQuests(HAREM, { character_id: id }),
+    // Aroused / fused forms carry their own episodes.
+    idsFor: (c) => [...new Set([c.character_id, c.aroused_character_id, c.fused_character_id])].filter((id) => id > 0),
+    dryRun
+  });
+
+  const runSupport = ({ dryRun = false } = {}) => runEpisodeList({
+    type: SUPPORT,
+    noun: 'summons',
+    fetchList: () => libraryList('/a_library/summon_episodes', CONFIG.support.displayFilter),
+    fetchQuests: (id) => episodeQuests(SUPPORT, { summon_id: id }),
+    idsFor: (s) => (s.summon_id > 0 ? [s.summon_id] : []),
+    dryRun
+  });
 
   // ------------------------------------------------------------------ epic --
 
@@ -481,6 +524,429 @@
     return `${state.unlocked} unlocked, ${state.done} chapters`;
   }
 
+  // ------------------------------------------------------------------ main --
+
+  const onSetupScreen = () =>
+    typeof runningScene()?._delegate?._touchSupportSummonPanel === 'function';
+  const onStoryScreen = () => /^(scenario|harem)\//.test(fragment())
+    || typeof runningScene()?._getScenarioId === 'function'
+    || typeof runningScene()?._getHaremSceneId === 'function';
+  const onResultScreen = () => /^quest\/q_003/.test(fragment())
+    || !!findWidget('btn_back_top') || !!findWidget('btn_retry');
+  const onBattleScreen = () => {
+    const id = Number(runningScene()?.getBattleId?.());
+    return Number.isFinite(id) && !/^quest\/q_003/.test(fragment());
+  };
+
+  const MAIN_NEVER_PRESS =
+    /cancel|black|close|back|return|no$|dismiss|delete|retire|withdrawal|restart|quit|exit/i;
+  const MAIN_CONFIRM_ORDER = [
+    'btn_blue', 'btn_ok', 'btn_challenge', 'btn_red',
+    'btn_yes', 'btn_decide', 'btn_execute'
+  ];
+  const MAIN_RESULT_BUTTONS = ['btn_next', 'btn_ok', 'btn_decide', 'btn_yes', 'btn_blue', 'btn_back_top'];
+  const MAIN_REFILL_USE = /^btn_(?:[a-z0-9]+_)*(use|consume|recover|refill)(?:_[a-z0-9]+)*$/i;
+
+  const mainPressedAt = new WeakMap();
+  const pressOnce = (target, root) => {
+    const w = typeof target === 'string' ? findWidget(target, root) : target;
+    if (!w) return false;
+    if (typeof w.isEnabled === 'function' && w.isEnabled() === false) return false;
+    if (Date.now() - (mainPressedAt.get(w) || 0) < CONFIG.main.repressMs) return false;
+    if (!rawPress(w)) return false;
+    mainPressedAt.set(w, Date.now());
+    return true;
+  };
+
+  const popupLayerNode = () => {
+    const scene = runningScene();
+    if (!scene) return null;
+    if (scene.popupLayer) return scene.popupLayer;
+    if (scene._popupLayer) return scene._popupLayer;
+    return findWidget('popupLayer', scene, false);
+  };
+
+  const visiblePopupNodes = () =>
+    (popupLayerNode()?.getChildren?.() || []).filter((n) => visibleChain(n));
+
+  const collectButtons = (root) => {
+    const out = [];
+    const walk = (node) => {
+      if (!node) return;
+      const name = node._name;
+      if (typeof name === 'string' && name.startsWith('btn_') && visibleChain(node)) {
+        out.push({ name, node, enabled: node.isEnabled ? node.isEnabled() !== false : true });
+      }
+      (node.getChildren?.() || []).forEach(walk);
+    };
+    walk(root);
+    return out;
+  };
+
+  const nodeTexts = (root) => {
+    const out = [];
+    const walk = (node) => {
+      if (!node || !visibleChain(node)) return;
+      if (typeof node.getString === 'function') {
+        const s = String(node.getString() || '').trim();
+        if (s) out.push(s);
+      }
+      (node.getChildren?.() || []).forEach(walk);
+    };
+    walk(root);
+    return out;
+  };
+
+  const pressMainPopup = () => {
+    const belt = findWidget('element_belt');
+    const caution = belt?.getParent?.();
+    if (caution && pressOnce('btn_ok', caution)) return 'element-caution/btn_ok';
+
+    for (const popup of visiblePopupNodes()) {
+      const buttons = collectButtons(popup).filter((b) => b.enabled);
+      const useBtn = buttons.find((b) => MAIN_REFILL_USE.test(b.name));
+      if (useBtn) {
+        const text = nodeTexts(popup).join(' ');
+        if (/elixir|recover|restore|\b(AP|BP)\b/i.test(text)) {
+          if (!CONFIG.main.autoRefill) return 'refill-needed';
+          if (pressOnce(useBtn.node)) return `refill/${useBtn.name}`;
+        }
+      }
+      const confirm = buttons
+        .filter((b) => MAIN_CONFIRM_ORDER.includes(b.name) && !MAIN_NEVER_PRESS.test(b.name))
+        .sort((a, b) => MAIN_CONFIRM_ORDER.indexOf(a.name) - MAIN_CONFIRM_ORDER.indexOf(b.name));
+      for (const b of confirm) {
+        if (pressOnce(b.node)) return `${popup._name || 'popup'}/${b.name}`;
+      }
+    }
+    return null;
+  };
+
+  const findSkipButton = () => {
+    let hit = null;
+    const walk = (node) => {
+      if (!node || hit) return;
+      const name = node._name;
+      if (typeof name === 'string' && /skip/i.test(name) && !MAIN_NEVER_PRESS.test(name)
+        && visibleChain(node) && (!node.isEnabled || node.isEnabled() !== false)) {
+        hit = node;
+        return;
+      }
+      (node.getChildren?.() || []).forEach(walk);
+    };
+    walk(runningScene());
+    return hit;
+  };
+
+  const supporterPanels = () => {
+    const controller = runningScene()?._delegate?._getSupporterListController?.();
+    const inner = controller?._scrollContentNode?.getInnerContainer?.();
+    const panels = (inner?.getChildren?.() || []).filter((n) => {
+      try { return !!n.getUserData?.()?.summon_info; } catch (_) { return false; }
+    });
+    return { controller, panels };
+  };
+
+  async function mainStartFromSetup() {
+    const cfg = CONFIG.main;
+    const delegate = runningScene()?._delegate;
+    if (typeof delegate?._touchSupportSummonPanel !== 'function') {
+      throw new Error('not on setup screen');
+    }
+
+    let panels = [];
+    let controller = null;
+    for (let i = 0; i < 20; i++) {
+      if (stopRequested) throw stopped();
+      ({ controller, panels } = supporterPanels());
+      if (panels.length) break;
+      await sleep(500);
+    }
+    if (!panels.length) throw new Error('no supporters loaded on setup screen');
+
+    await sleep(cfg.stepDelayMs);
+    const pick = panels[cfg.supporterIndex] ? cfg.supporterIndex : 0;
+    const panel = panels[pick];
+    const info = panel.getUserData();
+    delegate.supportSummonTabElementType = controller.getSeletedTabIndex();
+    delegate._touchSupportSummonPanel(panel, info);
+    log(`  support #${pick}: ${info?.summon_info?.name || 'supporter'}`);
+    await sleep(cfg.walkStepDelayMs);
+
+    let pressedGo = false;
+    for (let i = 0; i < 20; i++) {
+      if (stopRequested) throw stopped();
+      await sleep(400);
+      const popup = findWidget('party_change');
+      if (!popup) continue;
+      await sleep(cfg.stepDelayMs);
+      if (pressOnce('btn_blue', popup)) { pressedGo = true; break; }
+    }
+    if (!pressedGo) throw new Error('party_change popup did not appear');
+
+    await sleep(cfg.walkStepDelayMs);
+    const deadline = Date.now() + cfg.confirmWaitMs;
+    while (Date.now() < deadline) {
+      if (stopRequested) throw stopped();
+      if (onStoryScreen() || onBattleScreen() || onResultScreen()) return;
+      const act = pressMainPopup();
+      if (act === 'refill-needed') throw new Error('out of AP (autoRefill is off)');
+      await sleep(act ? cfg.stepDelayMs : 250);
+    }
+    if (!onStoryScreen() && !onBattleScreen() && !onResultScreen()) {
+      throw new Error('quest did not start after setup confirm');
+    }
+  }
+
+  async function driveMainEpisode(quest) {
+    const cfg = CONFIG.main;
+    let sawBattleOrStory = false;
+    let resultSince = 0;
+    let offScreenSince = 0;
+    const deadline = Date.now() + cfg.battleTimeoutMs;
+
+    while (Date.now() < deadline) {
+      if (stopRequested) throw stopped();
+
+      if (onBattleScreen()) {
+        sawBattleOrStory = true;
+        resultSince = 0;
+        offScreenSince = 0;
+        const battleId = runningScene()?.getBattleId?.();
+        log(`  battle ${battleId}: waiting for ability script`);
+        const outcome = await waitEpicBattle(battleId);
+        if (outcome !== 'win' && outcome !== 'complete') {
+          throw new Error(`battle ${battleId} ${outcome}`);
+        }
+        await sleep(cfg.settleMs);
+        continue;
+      }
+
+      if (onStoryScreen()) {
+        sawBattleOrStory = true;
+        resultSince = 0;
+        offScreenSince = 0;
+        const pop = pressMainPopup();
+        if (pop) {
+          await sleep(cfg.stepDelayMs);
+          continue;
+        }
+        // Story runs in TyranoScript (kh.scenario.Scene) or AnimPlayer (kh.harem.Scene),
+        // not cocos2d widgets.
+        const scene = runningScene();
+        if (typeof scene?.skip === 'function' && !scene._destroyTyranoFiredFlag) {
+          let kag = null;
+          try { kag = scene._getKag?.(); } catch (_) { /* iframe not ready */ }
+          if (kag) {
+            scene.skip();
+            await sleep(cfg.stepDelayMs);
+            continue;
+          }
+        }
+        if (typeof scene?._getHaremSceneId === 'function' && scene.ap?.talkSequencer) {
+          const frame = document.getElementById(kh?.env?.scenarioFrame || 'scenarioFrame');
+          if (frame) frame.style.transform = '';
+          try { scene.ap.remove?.(); } catch (_) { /* ignore */ }
+          scene._navigate(true);
+          await sleep(cfg.stepDelayMs);
+          continue;
+        }
+        const skipBtn = findSkipButton();
+        if (skipBtn && pressOnce(skipBtn)) {
+          await sleep(cfg.stepDelayMs);
+          continue;
+        }
+        await sleep(250);
+        continue;
+      }
+
+      if (onResultScreen()) {
+        sawBattleOrStory = true;
+        offScreenSince = 0;
+        if (!resultSince) resultSince = Date.now();
+        const pop = pressMainPopup();
+        if (pop) {
+          await sleep(cfg.stepDelayMs);
+          continue;
+        }
+        for (const name of MAIN_RESULT_BUTTONS) {
+          if (pressOnce(name)) {
+            await sleep(cfg.stepDelayMs);
+            break;
+          }
+        }
+        if (Date.now() - resultSince > cfg.resultWaitMs) {
+          router().navigate('quest/q_001');
+          await sleep(cfg.walkStepDelayMs);
+          return;
+        }
+        await sleep(300);
+        continue;
+      }
+
+      if (sawBattleOrStory && !onSetupScreen()) {
+        if (!offScreenSince) offScreenSince = Date.now();
+        if (Date.now() - offScreenSince > 2500) return;
+      } else {
+        offScreenSince = 0;
+      }
+
+      const pop = pressMainPopup();
+      if (pop) {
+        await sleep(cfg.stepDelayMs);
+        continue;
+      }
+      await sleep(300);
+    }
+    throw new Error(`${quest.title}: episode timed out`);
+  }
+
+  // ---- AP refill (from the hoster) ----
+  const apGainItems = async () =>
+    unwrap(await timed(kh.createInstance('apiAItems').getApGain(), 'AP items'))?.data || [];
+  const useApItem = async (aItemId, num = 1) =>
+    unwrap(await timed(kh.createInstance('apiAItems').useItem(aItemId, num), 'use item'));
+  const questPoints = async () =>
+    (await httpGet('/a_players/me/quest_points'))?.quest_points || {};
+  // The client caches quest points; an item used through the API leaves its start check on the old AP.
+  const clearApCache = () => {
+    try { kh.createInstance('myselfInfoRepository').clearQuestPointCache(); } catch (_) {}
+  };
+  const refillBudget = { left: 0 };
+
+  // Returns AP on hand afterwards; the caller decides.
+  async function ensureAp(cost) {
+    const cfg = CONFIG.main;
+    let pts = await questPoints();
+    if ((pts.ap ?? 0) >= cost || !cfg.refillAp) return pts.ap ?? 0;
+
+    const items = (await apGainItems()).filter((i) => cfg.refillItemIds.includes(i.item_id));
+    let refilled = false;
+    while ((pts.ap ?? 0) < cost && refillBudget.left > 0) {
+      if (stopRequested) throw stopped();
+      const item = items.find((i) => i.num > 0);
+      if (!item) { log('  no refill items of the allowed kind left'); break; }
+      try {
+        await useApItem(item.a_item_id);
+      } catch (err) {
+        log(`  refill failed: ${String(err).slice(0, 100)}`, 'err');
+        break;
+      }
+      item.num -= 1;
+      refillBudget.left -= 1;
+      refilled = true;
+      await sleep(cfg.stepDelayMs);
+      const before = pts.ap ?? 0;
+      pts = await questPoints();
+      log(`  refill: ${item.name}, AP ${before} -> ${pts.ap ?? '?'}, ${item.num} left`);
+    }
+    if (refilled) clearApCache();
+    return pts.ap ?? 0;
+  }
+
+  async function runMain({ dryRun = false } = {}) {
+    if (!dryRun && !window.__kamihimeAbilityPriorityInstalled) {
+      throw new Error('ability script not running: nothing to fight with');
+    }
+    const ab = abilityState();
+    refillBudget.left = CONFIG.main.refillAp ? CONFIG.main.maxRefills : 0;
+    const savedMode = ab?.mode || 'auto';
+    const activeMode = savedMode === 'off' ? 'auto' : savedMode;
+    const setAb = (m) => {
+      if (dryRun) return;
+      if (typeof abilityState()?.setMode === 'function') abilityState().setMode(m, { persist: false });
+    };
+
+    // Keep ability script off until the support pick screen (q_002) is up.
+    setAb('off');
+    try {
+      for (;;) {
+        if (stopRequested) throw stopped();
+        await readPause();
+        const world = await httpGet('/a_worlds/current');
+        const areas = (world?.a_areas || []).filter((a) => a.is_released);
+        const area = areas.find((a) => (a.not_clear_quest_info?.main_num ?? 0) > 0);
+        if (!area) break;
+
+        state.progress = area.area_name || `Area ${area.area_id}`;
+        render();
+
+        const info = await httpPut('/a_quest_info/me', { current_a_area_id: area.a_area_id });
+        if (info?.current_a_area_id !== area.a_area_id) {
+          throw new Error(`failed to switch to area ${area.area_name}`);
+        }
+        await readPause();
+        const quests = (await httpGet('/a_areas/current/quests', { type: 'main' }))?.data || [];
+        const quest = quests.find((q) => !q.is_cleared);
+        if (!quest) {
+          log(`${area.area_name}: no uncleared quests returned, stopping`);
+          break;
+        }
+
+        const episodeNum = (Number(quest.now_progress) || 0) + 1;
+        const episode = (quest.episodes || []).find((e) => e.num === episodeNum)
+          || (quest.episodes || [])[0] || {};
+        const tag = `${area.area_name} — ${quest.title} (${episodeNum}/${quest.max_progress})`;
+        state.progress = tag;
+        render();
+
+        if (dryRun) {
+          log(`[dry] ${tag}${episode.episode_only ? ' [story-only]' : ''}`);
+          break;
+        }
+
+        log(tag);
+        setAb('off');
+        if (episode.episode_only) {
+          const out = await playQuest('scenario_only_main', quest.quest_id, {
+            a_party_id: null,
+            support_a_summon_id: null,
+            episode_num: episodeNum
+          });
+          if (out === 'finish') await claimPendingResults();
+          state.done++;
+          log(`  ${tag} done (story-only)`, 'ok');
+          await pause();
+          continue;
+        }
+        const params = {
+          target: 'quest',
+          quest_id: quest.quest_id,
+          owner_account_id: quest.owner_account_id,
+          quest_type: 'main',
+          episode_num: episodeNum,
+          recommended_element_type: episode.recommended_element_type ?? 0,
+          returnQuestRoute: 'quest/q_001',
+          is_cost_returnable: quest.isCostReturnable ?? quest.is_cost_returnable
+        };
+        const cost = Number(quest.quest_ap ?? episode.quest_ap ?? 0);
+        if (cost > 0) {
+          const ap = await ensureAp(cost);
+          if (ap < cost) throw new Error(`${tag}: need ${cost} AP, have ${ap}`);
+        }
+        router().navigate('quest/q_002', { q_002: params });
+        if (!await waitFor(onSetupScreen, CONFIG.main.setupWaitMs)) {
+          throw new Error(`${tag}: setup screen (q_002) did not open`);
+        }
+        await sleep(CONFIG.main.settleMs);
+
+        // Support pick screen is up: enable the ability script now.
+        setAb(activeMode);
+        await mainStartFromSetup();
+        await driveMainEpisode(quest);
+
+        // Back off until the next support pick screen.
+        setAb('off');
+        state.done++;
+        log(`  ${tag} done`, 'ok');
+        await pause();
+      }
+      return `${state.done} episodes`;
+    } finally {
+      setAb(savedMode);
+    }
+  }
+
   // --------------------------------------------------------------- upgrade --
 
   // List items carry rare as ssrare/srare/rare and no name, max_level or exp.
@@ -619,8 +1085,8 @@
 
   // ------------------------------------------------------------------- run --
 
-  const RUNNERS = { harem: runHarem, epic: runEpic, break: runBreak, level: runLevel };
-  const LABELS = { harem: 'Harem', epic: 'Epic', break: 'Limit break', level: 'Level up' };
+  const RUNNERS = { harem: runHarem, support: runSupport, epic: runEpic, main: runMain, break: runBreak, level: runLevel };
+  const LABELS = { harem: 'Harem', support: 'Support', epic: 'Epic', main: 'Main', break: 'Limit break', level: 'Level up' };
 
   const els = {};
   function log(msg, cls = '') {
@@ -789,7 +1255,7 @@
           failed <b class="failed">0</b></div>
         <div class="phase">idle</div>
         <div class="btns"><span class="lbl">Story</span>
-          <button class="go" data-mode="harem"></button><button class="go" data-mode="epic"></button></div>
+          <button class="go" data-mode="harem"></button><button class="go" data-mode="support"></button><button class="go" data-mode="epic"></button><button class="go" data-mode="main"></button></div>
         <div class="btns"><span class="lbl">Upgrade</span>
           <button class="go" data-mode="break"></button><button class="go" data-mode="level"></button>
           <span style="flex:1"></span><button class="copy">Copy log</button></div>

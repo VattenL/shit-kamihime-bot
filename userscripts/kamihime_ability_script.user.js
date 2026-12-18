@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kamihime Ability Script
 // @namespace    local.kamihime.tools
-// @version      2.0.2
+// @version      2.0.4
 // @description  Auto (color priority), Script (line by line from a panel), or Off. REC turns a hand-played battle into a script. Quest loop tab re-runs one quest in Auto.
 // @match        https://gnkh-api-r.prod.nkh.dmmgames.com/front/cocos2d-proj/components-pc/game/app.html*
 // @match        https://r.kamihimeproject.net/front/cocos2d-proj/components-pc/game/app.html*
@@ -350,6 +350,7 @@
   const TARGET_MODES = ['game', 'small', 'big'];
   CONFIG.targetMode = TARGET_MODES.includes(store.get('khAbility.targetMode'))
     ? store.get('khAbility.targetMode') : 'game';
+  CONFIG.forceBurst = store.get('khAbility.forceBurst') !== '0';
 
   // Script format, one action per line, 1-based:
   //   P2 S1         ability: character 2, slot 1
@@ -927,6 +928,13 @@
       const logEl = el('pre', `${pre}flex:1;min-height:60px;max-height:25vh;color:#9cf;`);
       setLogText(logEl, lines.join('\n'));
 
+      const forceBurstButton = el('button', `${BUTTON}margin-left:auto;`, 'Force burst');
+      forceBurstButton.title = 'Bật: luôn bật Burst khi đánh. Tắt: luôn tắt Burst khi đánh.';
+      forceBurstButton.onclick = () => {
+        CONFIG.forceBurst = !CONFIG.forceBurst;
+        store.set('khAbility.forceBurst', CONFIG.forceBurst ? '1' : '0');
+        refresh();
+      };
       // Tabs: Ability and Quest loop; the dot is the loop's status.
       const abilityPane = el('div', 'display:flex;flex-direction:column;min-height:0;');
       abilityPane.append(bossRow, scriptBox, partyEl, logEl);
@@ -945,12 +953,14 @@
         };
         tabRow.append(button);
       });
+      tabRow.append(forceBurstButton);
       body.append(tabRow, abilityPane, loopPane);
       root.append(head, body);
       document.body.appendChild(root);
       ui = {
         head, stateDot, recButton, modeButtons, scriptBox, editor, gutter, dirtyMark, lineInput, recPick,
         statusEl, partyEl, logEl, autoStartButton, errorAutoButton, bossRow, settingsPane, targetButtons,
+        forceBurstButton,
         tabButtons, abilityPane, loopPane, loopDot
       };
       loopHooks.mount?.(loopPane, loopDot);
@@ -1363,6 +1373,7 @@
       renderGutter();
       ui.autoStartButton.style.background = control.autoStart ? '#2a6' : '#444';
       ui.errorAutoButton.style.background = control.errorAuto ? '#2a6' : '#444';
+      if (ui.forceBurstButton) ui.forceBurstButton.style.background = CONFIG.forceBurst ? '#2a6' : '#444';
       if (document.activeElement !== ui.lineInput) ui.lineInput.value = String(control.pointer + 1);
       ui.statusEl.textContent = status.text;
       ui.statusEl.style.color = status.error ? '#f77' : '#9f9';
@@ -1463,6 +1474,8 @@
     overlay.status(mode === 'off' ? 'off: đánh tay' : '');
     logLine(`mode -> ${mode}`);
   };
+  // Exposed for companion scripts (e.g. Story Runner) to toggle temporary Off.
+  self.setMode = (mode, opts) => { if (MODES.includes(mode)) setMode(mode, opts); };
 
   // Off while a story plays (temporary, not saved), the previous mode back once
   // the router leaves it. The quest loop's own story quests are left alone.
@@ -2789,9 +2802,7 @@
             }
           } else {
             const target = enemyTargetFor(liveState);
-            const burst = cmd.burst ?? (CONFIG.forceBurst || (
-              typeof world?.battleUI?.isFlgUseSpecialAttack === 'function'
-                ? world.battleUI.isFlgUseSpecialAttack() : false));
+            const burst = cmd.burst ?? CONFIG.forceBurst;
             phase = 'send';
             body = unwrap(await api.postAttack(questType, burst, target));
             result.attacks.push({
@@ -3048,9 +3059,7 @@
       try {
         if (stale()) { result.aborted = 'scene-reloaded'; break; }
         const target = enemyTargetFor(liveState);
-        const burstEnabled = CONFIG.forceBurst || (
-          typeof world?.battleUI?.isFlgUseSpecialAttack === 'function'
-            ? world.battleUI.isFlgUseSpecialAttack() : false);
+        const burstEnabled = CONFIG.forceBurst;
         const body = unwrap(await api.postAttack(questType, burstEnabled, target));
         const commands = commandsOf(body);
         cycleResult.attack =

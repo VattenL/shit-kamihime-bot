@@ -1,5 +1,13 @@
 # Kamihime Ability Bypass - Patch Notes
 
+## Ability Script 2.0.4
+
+- **Force burst toggle.** Added a **Force burst** button next to **Quest loop** in the panel tab bar (saved to `localStorage`). When off, attacks follow the game's own Burst toggle instead of forcing burst on.
+
+## Ability Script 2.0.3
+
+- **Companion `setMode` hook.** Exposes `window.__kamihimeAbilityPriority.setMode(mode, opts)` so companion scripts (such as Story Runner's Main Quest mode) can keep the ability script `off` until the support pick screen is up without overwriting the saved mode.
+
 ## Ability Script 2.0.2
 
 - **Smart log scroll.** Both the Ability tab log and the Quest loop tab log
